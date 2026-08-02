@@ -1,0 +1,14 @@
+.git/
+.gitignore
+.pepeignore
+build/
+managed_components/
+tools/
+CMakeLists.txt
+Makefile
+sdkconfig
+sdkconfig.defaults
+partitions.csv
+upload.sh
+env.json
+schema.json

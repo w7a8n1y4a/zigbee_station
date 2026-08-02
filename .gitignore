@@ -1,0 +1,10 @@
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+env.json
+schema.json
+log.json
+*.bin
+*.elf
+*.map

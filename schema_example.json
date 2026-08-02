@@ -1,0 +1,18 @@
+{
+    "input_base_topic": [
+        "update/pepeunit",
+        "env_update/pepeunit",
+        "schema_update/pepeunit",
+        "log_sync/pepeunit"
+    ],
+    "output_base_topic": [
+        "state/pepeunit",
+        "log/pepeunit"
+    ],
+    "input_topic": [
+        "zigbee_command/pepeunit"
+    ],
+    "output_topic": [
+        "zigbee_event/pepeunit"
+    ]
+}

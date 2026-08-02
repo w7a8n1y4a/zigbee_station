@@ -1,0 +1,21 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "config_store.c"
+        "pepeunit_client.c"
+        "zigbee_bridge.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        app_update
+        esp_event
+        esp_http_client
+        esp_https_ota
+        esp_netif
+        esp_partition
+        esp_wifi
+        espressif__esp-zboss-lib
+        espressif__esp-zigbee-lib
+        json
+        mqtt
+        nvs_flash
+)

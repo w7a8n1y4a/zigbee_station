@@ -1,0 +1,49 @@
+[general]
+name = "Zigbee Station ESP32-C6"
+description = "Универсальный двунаправленный Zigbee ↔ MQTT Coordinator для Pepeunit"
+language = "C (ESP-IDF)"
+hardware = ["Seeed Studio XIAO ESP32-C6 4MB", "IEEE 802.15.4", "Wi-Fi"]
+stack = ["ESP-IDF 5.4", "ESP Zigbee SDK 1.6.8", "ESP-MQTT"]
+version = "0.1.0"
+license = "AGPL v3 License"
+authors = [
+    {name = "Ivan Serebrennikov", email = "admin@silberworks.com"}
+]
+
+[env_description]
+PUC_WIFI_SSID = "Имя Wi-Fi сети"
+PUC_WIFI_PASS = "Пароль Wi-Fi сети"
+ZIGBEE_CHANNEL = "Zigbee channel от 11 до 26"
+ZIGBEE_PERMIT_JOIN_SECONDS = "Время открытия сети для подключения устройств, максимум 254 секунды"
+ZIGBEE_MAX_CHILDREN = "Максимальное количество непосредственных дочерних устройств Coordinator"
+ZIGBEE_TX_QUEUE_SIZE = "Размер очереди MQTT → Zigbee"
+ZIGBEE_RX_QUEUE_SIZE = "Размер очереди Zigbee → MQTT"
+ZIGBEE_REGISTRY_SYNC_INTERVAL = "Интервал резервного копирования registry в Pepeunit, секунды"
+ZIGBEE_DEFAULT_TX_RADIUS = "Максимальное число Zigbee hops, 0 выбирает значение стека"
+ZIGBEE_DEFAULT_TX_ACK = "Запрашивать APS ACK по умолчанию"
+
+[topic_assignment]
+"zigbee_command/pepeunit" = "Принимает команды aps_send, permit_join и registry_sync"
+"zigbee_event/pepeunit" = "Публикует APS frames, registry, network events и ошибки; назначение определяется полем type"
+
+[work_algorithm]
+steps = [
+    "Загрузить env.json и schema.json из отдельной NVS partition",
+    "Восстановить Zigbee network state и registry из локальной NVS",
+    "Запустить Zigbee Coordinator и сформировать сеть при первом старте",
+    "Подключиться к Wi-Fi и MQTT с JWT в качестве username",
+    "Подписаться на системные и Zigbee input topics",
+    "Передавать APS/ZCL команды из MQTT в Zigbee сеть",
+    "Публиковать адресованные Coordinator APS frames и network events в MQTT",
+    "Периодически сохранять registry через Pepeunit state storage",
+    "Обновлять compiled firmware через inactive OTA slot и bootloader rollback"
+]
+
+[installation]
+steps = [
+    "Установить и активировать ESP-IDF 5.4.x",
+    "Создать Unit в Pepeunit и получить env.json и schema.json",
+    "Подключить Seeed Studio XIAO ESP32-C6 по USB",
+    "Выполнить make upload PORT=/dev/ttyACM0",
+    "Открыть serial monitor командой make monitor PORT=/dev/ttyACM0"
+]
