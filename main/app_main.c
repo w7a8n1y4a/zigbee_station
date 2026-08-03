@@ -22,6 +22,15 @@ static esp_err_t init_default_nvs(void)
 
 void app_main(void)
 {
+    ESP_ERROR_CHECK(init_default_nvs());
+    ESP_ERROR_CHECK(pu_config_store_init());
+    bool imported_staging = false;
+    if (!pu_config_is_provisioned()) {
+        ESP_LOGI(TAG, "Importing env.json and schema.json from flash staging partitions");
+        ESP_ERROR_CHECK(pu_config_import_staging());
+        imported_staging = true;
+    }
+
     esp_zb_platform_config_t zigbee_platform = {
         .radio_config = {
             .radio_mode = ZB_RADIO_MODE_NATIVE,
@@ -31,11 +40,17 @@ void app_main(void)
         },
     };
     ESP_ERROR_CHECK(esp_zb_platform_config(&zigbee_platform));
-    ESP_ERROR_CHECK(init_default_nvs());
-    ESP_ERROR_CHECK(pu_config_store_init());
 
     pu_client_t *client = NULL;
     ESP_ERROR_CHECK(pu_client_create(&client));
+    if (imported_staging) {
+        ESP_ERROR_CHECK(pu_config_mark_provisioned());
+        esp_err_t erase_err = pu_config_erase_staging();
+        if (erase_err != ESP_OK) {
+            ESP_LOGW(TAG, "Could not erase config staging partitions: %s",
+                     esp_err_to_name(erase_err));
+        }
+    }
 
     zigbee_bridge_t *bridge = NULL;
     ESP_ERROR_CHECK(zigbee_bridge_create(client, &bridge));

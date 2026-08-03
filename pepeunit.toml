@@ -28,7 +28,8 @@ ZIGBEE_DEFAULT_TX_ACK = "Запрашивать APS ACK по умолчанию"
 
 [work_algorithm]
 steps = [
-    "Загрузить env.json и schema.json из отдельной NVS partition",
+    "При первом старте проверить и импортировать env.json и schema.json из staging-разделов flash",
+    "После проверки сохранить конфигурацию в NVS и стереть staging-разделы",
     "Восстановить Zigbee network state и registry из локальной NVS",
     "Запустить Zigbee Coordinator и сформировать сеть при первом старте",
     "Подключиться к Wi-Fi и MQTT с JWT в качестве username",
@@ -41,9 +42,10 @@ steps = [
 
 [installation]
 steps = [
-    "Установить и активировать ESP-IDF 5.4.x",
-    "Создать Unit в Pepeunit и получить env.json и schema.json",
+    "Установить esptool командой python -m pip install esptool",
+    "Скачать zigbee_station.bin, env.json и schema.json из Pepeunit",
     "Подключить Seeed Studio XIAO ESP32-C6 по USB",
-    "Выполнить make upload PORT=/dev/ttyACM0",
-    "Открыть serial monitor командой make monitor PORT=/dev/ttyACM0"
+    "Прошить python -m esptool --chip esp32c6 --port /dev/ttyACM0 write_flash 0x0 zigbee_station.bin",
+    "Отдельной командой прошить конфигурацию: python -m esptool --chip esp32c6 --port /dev/ttyACM0 write_flash 0x1C000 env.json 0x20000 schema.json",
+    "Перезагрузить устройство; прошивка проверит JSON, перенесёт его в NVS и сотрёт staging-разделы"
 ]

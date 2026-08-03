@@ -6,6 +6,7 @@
 
 #include "config_store.h"
 #include "esp_app_desc.h"
+#include "esp_app_format.h"
 #include "esp_check.h"
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
@@ -28,6 +29,7 @@
 #define WIFI_MAXIMUM_RETRY 10
 #define HTTP_MAX_RESPONSE (64U * 1024U)
 #define MQTT_MAX_MESSAGE (40U * 1024U)
+#define FACTORY_APP_OFFSET 0x40000U
 
 static const char *TAG = "pepeunit";
 
@@ -477,6 +479,17 @@ static esp_err_t download_config(pu_client_t *client, const char *path, const ch
     return err;
 }
 
+static bool is_application_image(const uint8_t *data, size_t length)
+{
+    const size_t descriptor_offset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+    if (data == NULL || length < descriptor_offset + sizeof(esp_app_desc_t) ||
+        data[0] != ESP_IMAGE_HEADER_MAGIC) {
+        return false;
+    }
+    const esp_app_desc_t *description = (const esp_app_desc_t *)(data + descriptor_offset);
+    return description->magic_word == ESP_APP_DESC_MAGIC_WORD;
+}
+
 static esp_err_t install_firmware(pu_client_t *client, const char *url)
 {
     esp_http_client_config_t config = {
@@ -502,34 +515,94 @@ static esp_err_t install_firmware(pu_client_t *client, const char *url)
         return ESP_ERR_INVALID_RESPONSE;
     }
 
-    const esp_partition_t *partition = esp_ota_get_next_update_partition(NULL);
-    esp_ota_handle_t ota = 0;
-    err = esp_ota_begin(partition, (size_t)content_length, &ota);
     uint8_t *buffer = malloc(4096);
-    if (err != ESP_OK || buffer == NULL) {
-        if (err == ESP_OK) {
+    if (buffer == NULL) {
+        esp_http_client_close(http);
+        esp_http_client_cleanup(http);
+        return ESP_ERR_NO_MEM;
+    }
+
+    int received = esp_http_client_read(http, (char *)buffer, 4096);
+    if (received <= 0) {
+        free(buffer);
+        esp_http_client_close(http);
+        esp_http_client_cleanup(http);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    size_t image_offset = 0;
+    if (!is_application_image(buffer, (size_t)received)) {
+        image_offset = FACTORY_APP_OFFSET;
+        if ((uint64_t)content_length <= image_offset) {
+            free(buffer);
+            esp_http_client_close(http);
+            esp_http_client_cleanup(http);
+            return ESP_ERR_INVALID_SIZE;
+        }
+
+        size_t skipped = (size_t)received;
+        while (skipped < image_offset) {
+            size_t requested = image_offset - skipped;
+            if (requested > 4096) {
+                requested = 4096;
+            }
+            received = esp_http_client_read(http, (char *)buffer, requested);
+            if (received <= 0) {
+                free(buffer);
+                esp_http_client_close(http);
+                esp_http_client_cleanup(http);
+                return ESP_ERR_INVALID_RESPONSE;
+            }
+            skipped += (size_t)received;
+        }
+        received = esp_http_client_read(http, (char *)buffer, 4096);
+        if (received <= 0 || !is_application_image(buffer, (size_t)received)) {
+            free(buffer);
+            esp_http_client_close(http);
+            esp_http_client_cleanup(http);
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        ESP_LOGI(TAG, "Factory image detected; installing application at offset 0x%x",
+                 FACTORY_APP_OFFSET);
+    }
+
+    size_t application_length = (size_t)content_length - image_offset;
+    const esp_partition_t *partition = esp_ota_get_next_update_partition(NULL);
+    if (partition == NULL || application_length > partition->size) {
+        free(buffer);
+        esp_http_client_close(http);
+        esp_http_client_cleanup(http);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    esp_ota_handle_t ota = 0;
+    err = esp_ota_begin(partition, application_length, &ota);
+    if (err == ESP_OK) {
+        err = esp_ota_write(ota, buffer, (size_t)received);
+    }
+    if (err != ESP_OK) {
+        if (ota != 0) {
             esp_ota_abort(ota);
-            err = ESP_ERR_NO_MEM;
         }
         free(buffer);
         esp_http_client_close(http);
         esp_http_client_cleanup(http);
         return err;
     }
-
-    int received;
+    size_t written = (size_t)received;
     while ((received = esp_http_client_read(http, (char *)buffer, 4096)) > 0) {
         err = esp_ota_write(ota, buffer, (size_t)received);
         if (err != ESP_OK) {
             break;
         }
+        written += (size_t)received;
     }
     free(buffer);
     esp_http_client_close(http);
     esp_http_client_cleanup(http);
-    if (received < 0 || err != ESP_OK) {
+    if (received < 0 || err != ESP_OK || written != application_length) {
         esp_ota_abort(ota);
-        return received < 0 ? ESP_FAIL : err;
+        return received < 0 || written != application_length ? ESP_FAIL : err;
     }
     ESP_RETURN_ON_ERROR(esp_ota_end(ota), TAG, "validate OTA image");
     return esp_ota_set_boot_partition(partition);

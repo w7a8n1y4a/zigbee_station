@@ -3,7 +3,6 @@
 .pepeignore
 build/
 managed_components/
-tools/
 CMakeLists.txt
 Makefile
 sdkconfig

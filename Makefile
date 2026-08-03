@@ -1,18 +1,28 @@
 IDF_PY ?= idf.py
+ESPTOOL ?= python -m esptool
 PORT ?= /dev/ttyACM0
 BAUD ?= 460800
+FACTORY_BIN ?= build/zigbee_station.bin
 ENV_FILE ?= env.json
 SCHEMA_FILE ?= schema.json
 
-.PHONY: all set-target build clean fullclean flash monitor erase provision upload menuconfig size
+.PHONY: all set-target build factory clean fullclean flash monitor erase upload menuconfig size
 
-all: build
+all: factory
 
 set-target:
 	$(IDF_PY) set-target esp32c6
 
 build:
 	$(IDF_PY) build
+
+factory: build
+	$(ESPTOOL) --chip esp32c6 merge_bin -o "$(FACTORY_BIN)" \
+		--flash_mode dio --flash_freq 80m --flash_size 4MB \
+		0x0 build/bootloader/bootloader.bin \
+		0x8000 build/partition_table/partition-table.bin \
+		0x1A000 build/ota_data_initial.bin \
+		0x40000 build/pepeunit_zigbee_station.bin
 
 clean:
 	$(IDF_PY) clean
@@ -28,9 +38,6 @@ monitor:
 
 erase:
 	$(IDF_PY) -p "$(PORT)" erase-flash
-
-provision:
-	./tools/provision.sh "$(PORT)" "$(ENV_FILE)" "$(SCHEMA_FILE)"
 
 upload:
 	./upload.sh "$(PORT)" "$(ENV_FILE)" "$(SCHEMA_FILE)"
