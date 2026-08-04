@@ -43,9 +43,8 @@ steps = [
 [installation]
 steps = [
     "Установить esptool командой python -m pip install esptool",
-    "Скачать zigbee_station.bin, env.json и schema.json из Pepeunit",
+    "Поместить Makefile, zigbee_station.bin, env.json и schema.json в одну директорию",
     "Подключить Seeed Studio XIAO ESP32-C6 по USB",
-    "Прошить python -m esptool --chip esp32c6 --port /dev/ttyACM0 write_flash 0x0 zigbee_station.bin",
-    "Отдельной командой прошить конфигурацию: python -m esptool --chip esp32c6 --port /dev/ttyACM0 write_flash 0x1C000 env.json 0x20000 schema.json",
+    "Выполнить make install PORT=/dev/ttyACM0",
     "Перезагрузить устройство; прошивка проверит JSON, перенесёт его в NVS и сотрёт staging-разделы"
 ]

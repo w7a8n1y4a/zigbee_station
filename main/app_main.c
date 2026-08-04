@@ -1,14 +1,38 @@
+#include "driver/gpio.h"
 #include "esp_check.h"
+#include "esp_coex_i154.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_system.h"
 #include "esp_zigbee_core.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs_flash.h"
 
 #include "config_store.h"
 #include "pepeunit_client.h"
 #include "zigbee_bridge.h"
 
+/* ESP-IDF 5.4 exports this symbol but omits its prototype from esp_coex_i154.h. */
+esp_err_t esp_coex_wifi_i154_enable(void);
+
 static const char *TAG = "app";
+
+static esp_err_t init_xiao_onboard_antenna(void)
+{
+    ESP_RETURN_ON_ERROR(gpio_reset_pin(GPIO_NUM_3), TAG, "reset RF switch power pin");
+    ESP_RETURN_ON_ERROR(
+        gpio_set_direction(GPIO_NUM_3, GPIO_MODE_OUTPUT), TAG, "configure RF switch power pin");
+    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_NUM_3, 0), TAG, "enable RF switch");
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    ESP_RETURN_ON_ERROR(gpio_reset_pin(GPIO_NUM_14), TAG, "reset antenna select pin");
+    ESP_RETURN_ON_ERROR(
+        gpio_set_direction(GPIO_NUM_14, GPIO_MODE_OUTPUT), TAG, "configure antenna select pin");
+    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_NUM_14, 0), TAG, "select onboard antenna");
+    ESP_LOGI(TAG, "XIAO ESP32-C6 onboard antenna enabled");
+    return ESP_OK;
+}
 
 static esp_err_t init_default_nvs(void)
 {
@@ -22,6 +46,7 @@ static esp_err_t init_default_nvs(void)
 
 void app_main(void)
 {
+    ESP_ERROR_CHECK(init_xiao_onboard_antenna());
     ESP_ERROR_CHECK(init_default_nvs());
     ESP_ERROR_CHECK(pu_config_store_init());
     bool imported_staging = false;
@@ -40,6 +65,8 @@ void app_main(void)
         },
     };
     ESP_ERROR_CHECK(esp_zb_platform_config(&zigbee_platform));
+    ESP_ERROR_CHECK(esp_coex_wifi_i154_enable());
+    ESP_LOGI(TAG, "Wi-Fi/IEEE 802.15.4 coexistence enabled");
 
     pu_client_t *client = NULL;
     ESP_ERROR_CHECK(pu_client_create(&client));
@@ -54,8 +81,16 @@ void app_main(void)
 
     zigbee_bridge_t *bridge = NULL;
     ESP_ERROR_CHECK(zigbee_bridge_create(client, &bridge));
+    esp_err_t client_start_err =
+        pu_client_start(client, zigbee_bridge_handle_mqtt, bridge);
+    if (client_start_err != ESP_OK) {
+        ESP_LOGE(TAG, "Pepeunit client startup failed: %s; restarting in 10 seconds",
+                 esp_err_to_name(client_start_err));
+        vTaskDelay(pdMS_TO_TICKS(10000));
+        esp_restart();
+        return;
+    }
     ESP_ERROR_CHECK(zigbee_bridge_start(bridge));
-    ESP_ERROR_CHECK(pu_client_start(client, zigbee_bridge_handle_mqtt, bridge));
 
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t state;

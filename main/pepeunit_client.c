@@ -14,6 +14,7 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -27,8 +28,10 @@
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAILED_BIT BIT1
 #define WIFI_MAXIMUM_RETRY 10
+#define WIFI_CONNECT_TIMEOUT_MS 60000
 #define HTTP_MAX_RESPONSE (64U * 1024U)
 #define MQTT_MAX_MESSAGE (40U * 1024U)
+#define MQTT_LOG_PAYLOAD_MAX 512U
 #define FACTORY_APP_OFFSET 0x40000U
 
 static const char *TAG = "pepeunit";
@@ -262,17 +265,82 @@ static void wifi_event_handler(void *argument, esp_event_base_t base, int32_t id
 {
     pu_client_t *client = argument;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        ESP_LOGI(TAG, "Wi-Fi station started");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        if (client->wifi_retry++ < WIFI_MAXIMUM_RETRY) {
+        const wifi_event_sta_disconnected_t *event = data;
+        ++client->wifi_retry;
+        if (client->wifi_retry <= WIFI_MAXIMUM_RETRY) {
+            ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%d), retry %d/%d",
+                     event == NULL ? -1 : event->reason,
+                     client->wifi_retry, WIFI_MAXIMUM_RETRY);
             esp_wifi_connect();
         } else {
+            ESP_LOGE(TAG, "Wi-Fi connection failed after %d retries", WIFI_MAXIMUM_RETRY);
             xEventGroupSetBits(client->wifi_events, WIFI_FAILED_BIT);
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *event = data;
         client->wifi_retry = 0;
+        if (event != NULL) {
+            ESP_LOGI(TAG, "Wi-Fi connected, IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        }
         xEventGroupSetBits(client->wifi_events, WIFI_CONNECTED_BIT);
     }
+}
+
+static void wifi_log_scan_results(const pu_client_t *client)
+{
+    wifi_country_t country = {0};
+    if (esp_wifi_get_country(&country) == ESP_OK) {
+        ESP_LOGI(TAG, "Wi-Fi country=%c%c, allowed channels=%u..%u, hardware band=2.4 GHz",
+                 country.cc[0], country.cc[1], country.schan,
+                 country.schan + country.nchan - 1);
+    }
+
+    wifi_scan_config_t scan_config = {
+        .show_hidden = true,
+    };
+    esp_err_t err = esp_wifi_scan_start(&scan_config, true);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Wi-Fi scan failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    uint16_t ap_count = 0;
+    if (esp_wifi_scan_get_ap_num(&ap_count) != ESP_OK || ap_count == 0) {
+        ESP_LOGW(TAG, "Wi-Fi scan found no 2.4 GHz access points");
+        return;
+    }
+
+    wifi_ap_record_t *records = calloc(ap_count, sizeof(*records));
+    if (records == NULL) {
+        ESP_LOGE(TAG, "Cannot allocate Wi-Fi scan results for %u access points", ap_count);
+        esp_wifi_clear_ap_list();
+        return;
+    }
+
+    uint16_t records_count = ap_count;
+    err = esp_wifi_scan_get_ap_records(&records_count, records);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot read Wi-Fi scan results: %s", esp_err_to_name(err));
+        free(records);
+        return;
+    }
+
+    bool target_found = false;
+    ESP_LOGI(TAG, "Wi-Fi scan found %u access points:", records_count);
+    for (uint16_t index = 0; index < records_count; ++index) {
+        const char *ssid = (const char *)records[index].ssid;
+        ESP_LOGI(TAG, "  SSID=\"%s\" channel=%u band=2.4GHz RSSI=%d auth=%d",
+                 ssid[0] == '\0' ? "<hidden>" : ssid,
+                 records[index].primary, records[index].rssi, records[index].authmode);
+        if (strcmp(ssid, client->settings.wifi_ssid) == 0) {
+            target_found = true;
+        }
+    }
+    ESP_LOGI(TAG, "Target SSID \"%s\" %s in scan results",
+             client->settings.wifi_ssid, target_found ? "found" : "not found");
+    free(records);
 }
 
 static esp_err_t wifi_connect(pu_client_t *client)
@@ -308,9 +376,22 @@ static esp_err_t wifi_connect(pu_client_t *client)
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &config), TAG, "wifi config");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start");
 
+    wifi_log_scan_results(client);
+    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID \"%s\"", client->settings.wifi_ssid);
+    ESP_RETURN_ON_ERROR(esp_wifi_connect(), TAG, "initial Wi-Fi connect");
+
     EventBits_t bits = xEventGroupWaitBits(client->wifi_events, WIFI_CONNECTED_BIT | WIFI_FAILED_BIT,
-                                           pdFALSE, pdFALSE, portMAX_DELAY);
-    return (bits & WIFI_CONNECTED_BIT) != 0 ? ESP_OK : ESP_FAIL;
+                                           pdFALSE, pdFALSE,
+                                           pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS));
+    if ((bits & WIFI_CONNECTED_BIT) != 0) {
+        return ESP_OK;
+    }
+    if ((bits & WIFI_FAILED_BIT) != 0) {
+        return ESP_FAIL;
+    }
+    ESP_LOGE(TAG, "Wi-Fi connection timed out after %d seconds",
+             WIFI_CONNECT_TIMEOUT_MS / 1000);
+    return ESP_ERR_TIMEOUT;
 }
 
 static const char *find_topic_key(cJSON *schema, const char *section_name, const char *topic)
@@ -334,6 +415,15 @@ static const char *find_topic_key(cJSON *schema, const char *section_name, const
     return NULL;
 }
 
+static void log_mqtt_message(
+    const char *direction, const char *topic, const void *payload, size_t length)
+{
+    size_t shown = length < MQTT_LOG_PAYLOAD_MAX ? length : MQTT_LOG_PAYLOAD_MAX;
+    ESP_LOGI(TAG, "MQTT %s topic=\"%s\" bytes=%zu payload=%.*s%s",
+             direction, topic, length, (int)shown, (const char *)payload,
+             shown < length ? "...[truncated]" : "");
+}
+
 static void subscribe_section(pu_client_t *client, const char *section_name)
 {
     cJSON *section = cJSON_GetObjectItemCaseSensitive(client->schema, section_name);
@@ -345,7 +435,9 @@ static void subscribe_section(pu_client_t *client, const char *section_name)
         cJSON *url = NULL;
         cJSON_ArrayForEach(url, entry) {
             if (cJSON_IsString(url)) {
-                esp_mqtt_client_subscribe(client->mqtt, url->valuestring, 1);
+                int message_id = esp_mqtt_client_subscribe(client->mqtt, url->valuestring, 1);
+                ESP_LOGI(TAG, "MQTT subscribe topic=\"%s\" qos=1 message_id=%d",
+                         url->valuestring, message_id);
             }
         }
     }
@@ -718,10 +810,30 @@ static void mqtt_event_handler(void *argument, esp_event_base_t base, int32_t id
 
     if (id == MQTT_EVENT_CONNECTED) {
         client->mqtt_connected = true;
+        ESP_LOGI(TAG, "MQTT connected to %s:%u", client->settings.mqtt_host,
+                 client->settings.mqtt_port);
         subscribe_section(client, "input_base_topic");
         subscribe_section(client, "input_topic");
+    } else if (id == MQTT_EVENT_SUBSCRIBED) {
+        ESP_LOGI(TAG, "MQTT subscription acknowledged message_id=%d", event->msg_id);
+    } else if (id == MQTT_EVENT_PUBLISHED) {
+        ESP_LOGI(TAG, "MQTT PUBACK received message_id=%d", event->msg_id);
     } else if (id == MQTT_EVENT_DISCONNECTED) {
         client->mqtt_connected = false;
+        ESP_LOGW(TAG, "MQTT disconnected");
+    } else if (id == MQTT_EVENT_ERROR) {
+        if (event != NULL && event->error_handle != NULL) {
+            ESP_LOGE(TAG,
+                     "MQTT error type=%d tls_esp=0x%x tls_stack=0x%x socket_errno=%d "
+                     "connect_return=%d",
+                     event->error_handle->error_type,
+                     event->error_handle->esp_tls_last_esp_err,
+                     event->error_handle->esp_tls_stack_err,
+                     event->error_handle->esp_transport_sock_errno,
+                     event->error_handle->connect_return_code);
+        } else {
+            ESP_LOGE(TAG, "MQTT transport error without details");
+        }
     } else if (id == MQTT_EVENT_DATA) {
         if (event->current_data_offset == 0) {
             reset_mqtt_message(&client->message);
@@ -740,6 +852,8 @@ static void mqtt_event_handler(void *argument, esp_event_base_t base, int32_t id
         memcpy(client->message.data + event->current_data_offset, event->data, event->data_len);
         client->message.received += (size_t)event->data_len;
         if (client->message.received == client->message.total) {
+            log_mqtt_message("RX", client->message.topic,
+                             client->message.data, client->message.total);
             dispatch_message(client, client->message.topic, client->message.data, client->message.total);
             reset_mqtt_message(&client->message);
         }
@@ -836,9 +950,17 @@ static esp_err_t publish_section(
     esp_err_t result = ESP_OK;
     cJSON *topic = NULL;
     cJSON_ArrayForEach(topic, topics) {
-        if (cJSON_IsString(topic) &&
-            esp_mqtt_client_publish(client->mqtt, topic->valuestring, payload, (int)length, 1, 0) < 0) {
-            result = ESP_FAIL;
+        if (cJSON_IsString(topic)) {
+            int message_id =
+                esp_mqtt_client_publish(client->mqtt, topic->valuestring, payload, (int)length, 1, 0);
+            if (message_id < 0) {
+                ESP_LOGE(TAG, "MQTT TX failed topic=\"%s\" bytes=%zu",
+                         topic->valuestring, length);
+                result = ESP_FAIL;
+            } else {
+                log_mqtt_message("TX", topic->valuestring, payload, length);
+                ESP_LOGI(TAG, "MQTT TX queued message_id=%d qos=1", message_id);
+            }
         }
     }
     return result;
