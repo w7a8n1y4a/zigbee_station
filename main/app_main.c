@@ -10,13 +10,25 @@
 #include "nvs_flash.h"
 
 #include "config_store.h"
-#include "pepeunit_client.h"
+#include "pu_client.h"
 #include "zigbee_bridge.h"
 
 /* ESP-IDF 5.4 exports this symbol but omits its prototype from esp_coex_i154.h. */
 esp_err_t esp_coex_wifi_i154_enable(void);
 
 static const char *TAG = "app";
+
+static void handle_client_config_reload(
+    pu_client_t *client, bool env_changed, bool schema_changed, void *context)
+{
+    (void)schema_changed;
+    (void)context;
+    if (env_changed) {
+        pu_client_log(client, PU_LOG_INFO, "Environment updated; restarting device");
+        vTaskDelay(pdMS_TO_TICKS(250));
+        esp_restart();
+    }
+}
 
 static esp_err_t init_xiao_onboard_antenna(void)
 {
@@ -69,7 +81,18 @@ void app_main(void)
     ESP_LOGI(TAG, "Wi-Fi/IEEE 802.15.4 coexistence enabled");
 
     pu_client_t *client = NULL;
-    ESP_ERROR_CHECK(pu_client_create(&client));
+    pu_client_config_t client_config = PU_CLIENT_CONFIG_DEFAULT();
+    client_config.nvs_partition = PU_CONFIG_PARTITION;
+    client_config.nvs_namespace = PU_CONFIG_NAMESPACE;
+    client_config.env_key = PU_ENV_KEY;
+    client_config.schema_key = PU_SCHEMA_KEY;
+    client_config.env_max_bytes = PU_ENV_MAX_BYTES;
+    client_config.schema_max_bytes = PU_SCHEMA_MAX_BYTES;
+    client_config.manage_wifi = true;
+    client_config.allow_plain_mqtt = true;
+    client_config.callbacks.on_input = zigbee_bridge_handle_mqtt;
+    client_config.callbacks.on_config_reloaded = handle_client_config_reload;
+    ESP_ERROR_CHECK(pu_client_create(&client_config, &client));
     if (imported_staging) {
         ESP_ERROR_CHECK(pu_config_mark_provisioned());
         esp_err_t erase_err = pu_config_erase_staging();
@@ -81,8 +104,7 @@ void app_main(void)
 
     zigbee_bridge_t *bridge = NULL;
     ESP_ERROR_CHECK(zigbee_bridge_create(client, &bridge));
-    esp_err_t client_start_err =
-        pu_client_start(client, zigbee_bridge_handle_mqtt, bridge);
+    esp_err_t client_start_err = pu_client_start(client);
     if (client_start_err != ESP_OK) {
         ESP_LOGE(TAG, "Pepeunit client startup failed: %s; restarting in 10 seconds",
                  esp_err_to_name(client_start_err));

@@ -2,7 +2,6 @@ idf_component_register(
     SRCS
         "app_main.c"
         "config_store.c"
-        "pepeunit_client.c"
         "zigbee_bridge.c"
     INCLUDE_DIRS "."
     REQUIRES
@@ -17,6 +16,6 @@ idf_component_register(
         espressif__esp-zboss-lib
         espressif__esp-zigbee-lib
         json
-        mqtt
         nvs_flash
+        pepeunit_esp_idf_client
 )

@@ -52,9 +52,20 @@ typedef struct {
     uint8_t payload[ZIGBEE_MAX_ASDU];
 } rx_frame_t;
 
+typedef struct {
+    uint8_t channel;
+    uint16_t permit_join_seconds;
+    uint8_t max_children;
+    uint16_t tx_queue_size;
+    uint16_t rx_queue_size;
+    uint32_t registry_sync_interval_seconds;
+    uint8_t default_radius;
+    bool default_ack;
+} zigbee_settings_t;
+
 struct zigbee_bridge {
     pu_client_t *client;
-    const pu_settings_t *settings;
+    zigbee_settings_t settings;
     QueueHandle_t tx_queue;
     QueueHandle_t rx_queue;
     SemaphoreHandle_t registry_lock;
@@ -480,8 +491,8 @@ static esp_err_t parse_tx_frame(zigbee_bridge_t *bridge, const uint8_t *payload,
     frame->src_endpoint = cJSON_IsNumber(source_endpoint)
                               ? (uint8_t)source_endpoint->valueint
                               : GATEWAY_ENDPOINT;
-    frame->radius = bridge->settings->zigbee_default_radius;
-    frame->tx_options = bridge->settings->zigbee_default_ack ? ESP_ZB_APSDE_TX_OPT_ACK_TX : 0;
+    frame->radius = bridge->settings.default_radius;
+    frame->tx_options = bridge->settings.default_ack ? ESP_ZB_APSDE_TX_OPT_ACK_TX : 0;
 
     cJSON *radius = cJSON_GetObjectItemCaseSensitive(root, "radius");
     cJSON *ack = cJSON_GetObjectItemCaseSensitive(root, "ack");
@@ -548,10 +559,13 @@ esp_err_t zigbee_bridge_permit_join(zigbee_bridge_t *bridge, uint16_t seconds)
 }
 
 void zigbee_bridge_handle_mqtt(
-    const char *topic_key, const uint8_t *payload, size_t length, void *context)
+    pu_client_t *client, const char *topic_key, const char *topic,
+    const uint8_t *payload, size_t length, void *context)
 {
-    zigbee_bridge_t *bridge = context;
-    if (strcmp(topic_key, "zigbee_command/pepeunit") != 0) {
+    (void)client;
+    (void)topic;
+    zigbee_bridge_t *bridge = context != NULL ? context : s_bridge;
+    if (bridge == NULL || strcmp(topic_key, "zigbee_command/pepeunit") != 0) {
         return;
     }
 
@@ -577,7 +591,7 @@ void zigbee_bridge_handle_mqtt(
         cJSON *seconds = cJSON_GetObjectItemCaseSensitive(root, "seconds");
         uint16_t duration = cJSON_IsNumber(seconds)
                                 ? (uint16_t)seconds->valueint
-                                : bridge->settings->zigbee_permit_join_seconds;
+                                : bridge->settings.permit_join_seconds;
         esp_err_t err = zigbee_bridge_permit_join(bridge, duration);
         cJSON *data = cJSON_CreateObject();
         cJSON_AddNumberToObject(data, "seconds", duration);
@@ -640,7 +654,7 @@ static void registry_sync_task(void *argument)
     }
 
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(bridge->settings->registry_sync_interval_seconds * 1000U));
+        vTaskDelay(pdMS_TO_TICKS(bridge->settings.registry_sync_interval_seconds * 1000U));
         xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
         char *registry = cJSON_PrintUnformatted(bridge->registry);
         xSemaphoreGive(bridge->registry_lock);
@@ -710,11 +724,11 @@ static void zigbee_task(void *argument)
         .esp_zb_role = ESP_ZB_DEVICE_TYPE_COORDINATOR,
         .install_code_policy = false,
         .nwk_cfg.zczr_cfg = {
-            .max_children = bridge->settings->zigbee_max_children,
+            .max_children = bridge->settings.max_children,
         },
     };
     esp_zb_init(&config);
-    esp_zb_set_primary_network_channel_set(1UL << bridge->settings->zigbee_channel);
+    esp_zb_set_primary_network_channel_set(1UL << bridge->settings.channel);
 
     esp_zb_ep_list_t *endpoints = esp_zb_ep_list_create();
     esp_zb_cluster_list_t *clusters = esp_zb_zcl_cluster_list_create();
@@ -736,6 +750,46 @@ static void zigbee_task(void *argument)
     vTaskDelete(NULL);
 }
 
+static int64_t env_int_or(pu_client_t *client, const char *key, int64_t fallback)
+{
+    int64_t value = 0;
+    return pu_client_env_get_int64(client, key, &value) == ESP_OK ? value : fallback;
+}
+
+static esp_err_t load_zigbee_settings(pu_client_t *client, zigbee_settings_t *settings)
+{
+    int64_t channel = env_int_or(client, "ZIGBEE_CHANNEL", 20);
+    int64_t permit_join = env_int_or(client, "ZIGBEE_PERMIT_JOIN_SECONDS", 180);
+    int64_t max_children = env_int_or(client, "ZIGBEE_MAX_CHILDREN", 32);
+    int64_t tx_queue_size = env_int_or(client, "ZIGBEE_TX_QUEUE_SIZE", 16);
+    int64_t rx_queue_size = env_int_or(client, "ZIGBEE_RX_QUEUE_SIZE", 32);
+    int64_t registry_interval = env_int_or(client, "ZIGBEE_REGISTRY_SYNC_INTERVAL", 900);
+    int64_t default_radius = env_int_or(client, "ZIGBEE_DEFAULT_TX_RADIUS", 0);
+    bool default_ack = true;
+    if (pu_client_env_get_bool(client, "ZIGBEE_DEFAULT_TX_ACK", &default_ack) != ESP_OK) {
+        default_ack = true;
+    }
+    if (channel < 11 || channel > 26 || permit_join < 0 || permit_join > 254 ||
+        max_children < 1 || max_children > UINT8_MAX ||
+        tx_queue_size < 1 || tx_queue_size > UINT16_MAX ||
+        rx_queue_size < 1 || rx_queue_size > UINT16_MAX ||
+        registry_interval < 1 || registry_interval > UINT32_MAX / 1000U ||
+        default_radius < 0 || default_radius > UINT8_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *settings = (zigbee_settings_t) {
+        .channel = (uint8_t)channel,
+        .permit_join_seconds = (uint16_t)permit_join,
+        .max_children = (uint8_t)max_children,
+        .tx_queue_size = (uint16_t)tx_queue_size,
+        .rx_queue_size = (uint16_t)rx_queue_size,
+        .registry_sync_interval_seconds = (uint32_t)registry_interval,
+        .default_radius = (uint8_t)default_radius,
+        .default_ack = default_ack,
+    };
+    return ESP_OK;
+}
+
 esp_err_t zigbee_bridge_create(pu_client_t *client, zigbee_bridge_t **output)
 {
     if (client == NULL || output == NULL) {
@@ -746,9 +800,13 @@ esp_err_t zigbee_bridge_create(pu_client_t *client, zigbee_bridge_t **output)
         return ESP_ERR_NO_MEM;
     }
     bridge->client = client;
-    bridge->settings = pu_client_settings(client);
-    bridge->tx_queue = xQueueCreate(bridge->settings->zigbee_tx_queue_size, sizeof(tx_frame_t));
-    bridge->rx_queue = xQueueCreate(bridge->settings->zigbee_rx_queue_size, sizeof(rx_frame_t));
+    esp_err_t err = load_zigbee_settings(client, &bridge->settings);
+    if (err != ESP_OK) {
+        free(bridge);
+        return err;
+    }
+    bridge->tx_queue = xQueueCreate(bridge->settings.tx_queue_size, sizeof(tx_frame_t));
+    bridge->rx_queue = xQueueCreate(bridge->settings.rx_queue_size, sizeof(rx_frame_t));
     bridge->registry_lock = xSemaphoreCreateMutex();
     if (bridge->tx_queue == NULL || bridge->rx_queue == NULL || bridge->registry_lock == NULL) {
         if (bridge->tx_queue != NULL) {
