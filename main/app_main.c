@@ -21,13 +21,16 @@ static const char *TAG = "app";
 static void handle_client_config_reload(
     pu_client_t *client, bool env_changed, bool schema_changed, void *context)
 {
-    (void)schema_changed;
     (void)context;
-    if (env_changed) {
-        pu_client_log(client, PU_LOG_INFO, "Environment updated; restarting device");
-        vTaskDelay(pdMS_TO_TICKS(250));
-        esp_restart();
+    esp_err_t err = pu_config_mirror_nvs_to_staging(env_changed, schema_changed);
+    if (err != ESP_OK) {
+        pu_client_log(client, PU_LOG_ERROR,
+                      "Failed to replace flash staging: env=%d schema=%d (%s)",
+                      env_changed, schema_changed, esp_err_to_name(err));
+        return;
     }
+    pu_client_log(client, PU_LOG_INFO, "Replaced flash config: env=%d schema=%d",
+                  env_changed, schema_changed);
 }
 
 static esp_err_t init_xiao_onboard_antenna(void)
@@ -89,17 +92,11 @@ void app_main(void)
     client_config.env_max_bytes = PU_ENV_MAX_BYTES;
     client_config.schema_max_bytes = PU_SCHEMA_MAX_BYTES;
     client_config.manage_wifi = true;
-    client_config.allow_plain_mqtt = true;
     client_config.callbacks.on_input = zigbee_bridge_handle_mqtt;
     client_config.callbacks.on_config_reloaded = handle_client_config_reload;
     ESP_ERROR_CHECK(pu_client_create(&client_config, &client));
     if (imported_staging) {
         ESP_ERROR_CHECK(pu_config_mark_provisioned());
-        esp_err_t erase_err = pu_config_erase_staging();
-        if (erase_err != ESP_OK) {
-            ESP_LOGW(TAG, "Could not erase config staging partitions: %s",
-                     esp_err_to_name(erase_err));
-        }
     }
 
     zigbee_bridge_t *bridge = NULL;

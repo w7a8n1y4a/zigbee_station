@@ -85,6 +85,27 @@ static esp_err_t load_staging_json(const char *label, size_t maximum_size, char 
     return ESP_OK;
 }
 
+static esp_err_t save_json(const char *key, size_t max_size, const char *json, size_t length)
+{
+    if (key == NULL || json == NULL || length == 0 || length > max_size) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open_from_partition(
+        PU_CONFIG_PARTITION, PU_CONFIG_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = nvs_set_blob(handle, key, json, length);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
 esp_err_t pu_config_import_staging(void)
 {
     char *env_json = NULL;
@@ -98,13 +119,66 @@ esp_err_t pu_config_import_staging(void)
             PU_SCHEMA_STAGING_PARTITION, PU_SCHEMA_MAX_BYTES, &schema_json, &schema_length);
     }
     if (err == ESP_OK) {
-        err = pu_config_save_json(PU_ENV_KEY, PU_ENV_MAX_BYTES, env_json, env_length);
+        err = save_json(PU_ENV_KEY, PU_ENV_MAX_BYTES, env_json, env_length);
     }
     if (err == ESP_OK) {
-        err = pu_config_save_json(PU_SCHEMA_KEY, PU_SCHEMA_MAX_BYTES, schema_json, schema_length);
+        err = save_json(PU_SCHEMA_KEY, PU_SCHEMA_MAX_BYTES, schema_json, schema_length);
     }
     free(env_json);
     free(schema_json);
+    return err;
+}
+
+static esp_err_t write_staging(const char *label, const char *json, size_t length, size_t maximum)
+{
+    if (label == NULL || json == NULL || length == 0 || length > maximum) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const esp_partition_t *partition = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, label);
+    if (partition == NULL || partition->size < maximum) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    size_t padded = (length + 3U) & ~3U;
+    if (padded > partition->size) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    uint8_t *buffer = malloc(padded);
+    if (buffer == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    memset(buffer, 0xff, padded);
+    memcpy(buffer, json, length);
+    esp_err_t err = esp_partition_erase_range(partition, 0, partition->size);
+    if (err == ESP_OK) {
+        err = esp_partition_write(partition, 0, buffer, padded);
+    }
+    free(buffer);
+    return err;
+}
+
+static esp_err_t mirror_key(const char *nvs_key, const char *label, size_t maximum)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open_from_partition(
+        PU_CONFIG_PARTITION, PU_CONFIG_NAMESPACE, NVS_READONLY, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    size_t size = 0;
+    err = nvs_get_blob(handle, nvs_key, NULL, &size);
+    char *json = err == ESP_OK && size > 0 && size <= maximum ? malloc(size) : NULL;
+    if (err == ESP_OK && json == NULL) {
+        err = size == 0 ? ESP_ERR_INVALID_SIZE : ESP_ERR_NO_MEM;
+    }
+    if (err == ESP_OK) {
+        err = nvs_get_blob(handle, nvs_key, json, &size);
+    }
+    nvs_close(handle);
+    if (err == ESP_OK) {
+        err = write_staging(label, json, size, maximum);
+    }
+    free(json);
     return err;
 }
 
@@ -123,6 +197,18 @@ esp_err_t pu_config_erase_staging(void)
     return ESP_OK;
 }
 
+esp_err_t pu_config_mirror_nvs_to_staging(bool env, bool schema)
+{
+    esp_err_t err = ESP_OK;
+    if (env) {
+        err = mirror_key(PU_ENV_KEY, PU_ENV_STAGING_PARTITION, PU_ENV_MAX_BYTES);
+    }
+    if (err == ESP_OK && schema) {
+        err = mirror_key(PU_SCHEMA_KEY, PU_SCHEMA_STAGING_PARTITION, PU_SCHEMA_MAX_BYTES);
+    }
+    return err;
+}
+
 esp_err_t pu_config_mark_provisioned(void)
 {
     nvs_handle_t handle;
@@ -132,68 +218,6 @@ esp_err_t pu_config_mark_provisioned(void)
         return err;
     }
     err = nvs_set_u8(handle, READY_KEY, 1);
-    if (err == ESP_OK) {
-        err = nvs_commit(handle);
-    }
-    nvs_close(handle);
-    return err;
-}
-
-esp_err_t pu_config_load_json(const char *key, size_t max_size, char **json, size_t *length)
-{
-    if (key == NULL || json == NULL || length == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open_from_partition(PU_CONFIG_PARTITION, PU_CONFIG_NAMESPACE, NVS_READONLY, &handle);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    size_t blob_size = 0;
-    err = nvs_get_blob(handle, key, NULL, &blob_size);
-    if (err != ESP_OK) {
-        nvs_close(handle);
-        return err;
-    }
-    if (blob_size == 0 || blob_size > max_size) {
-        nvs_close(handle);
-        return ESP_ERR_INVALID_SIZE;
-    }
-
-    char *buffer = calloc(1, blob_size + 1);
-    if (buffer == NULL) {
-        nvs_close(handle);
-        return ESP_ERR_NO_MEM;
-    }
-
-    err = nvs_get_blob(handle, key, buffer, &blob_size);
-    nvs_close(handle);
-    if (err != ESP_OK) {
-        free(buffer);
-        return err;
-    }
-
-    buffer[blob_size] = '\0';
-    *json = buffer;
-    *length = blob_size;
-    return ESP_OK;
-}
-
-esp_err_t pu_config_save_json(const char *key, size_t max_size, const char *json, size_t length)
-{
-    if (key == NULL || json == NULL || length == 0 || length > max_size) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open_from_partition(PU_CONFIG_PARTITION, PU_CONFIG_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    err = nvs_set_blob(handle, key, json, length);
     if (err == ESP_OK) {
         err = nvs_commit(handle);
     }

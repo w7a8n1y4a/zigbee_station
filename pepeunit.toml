@@ -29,7 +29,7 @@ ZIGBEE_DEFAULT_TX_ACK = "Запрашивать APS ACK по умолчанию"
 [work_algorithm]
 steps = [
     "При первом старте проверить и импортировать env.json и schema.json из staging-разделов flash",
-    "После проверки сохранить конфигурацию в NVS и стереть staging-разделы",
+    "После проверки сохранить конфигурацию в NVS; при обновлении env/schema зеркалировать её обратно в staging",
     "Восстановить Zigbee network state и registry из локальной NVS",
     "Запустить Zigbee Coordinator и сформировать сеть при первом старте",
     "Подключиться к Wi-Fi и MQTT с JWT в качестве username",
@@ -46,5 +46,5 @@ steps = [
     "Поместить Makefile, zigbee_station.bin, env.json и schema.json в одну директорию",
     "Подключить Seeed Studio XIAO ESP32-C6 по USB",
     "Выполнить make install PORT=/dev/ttyACM0",
-    "Перезагрузить устройство; прошивка проверит JSON, перенесёт его в NVS и сотрёт staging-разделы"
+    "Перезагрузить устройство; прошивка проверит JSON и перенесёт его в NVS"
 ]

@@ -189,7 +189,7 @@ static void publish_event(zigbee_bridge_t *bridge, const char *event_name, cJSON
     char *json = cJSON_PrintUnformatted(event);
     cJSON_Delete(event);
     if (json != NULL) {
-        pu_client_publish_key(bridge->client, "zigbee_event/pepeunit", json);
+        pu_client_publish_to_topics(bridge->client, "zigbee_event/pepeunit", json);
         free(json);
     }
 }
@@ -206,7 +206,7 @@ static void publish_registry_snapshot(zigbee_bridge_t *bridge)
     char *json = cJSON_PrintUnformatted(snapshot);
     cJSON_Delete(snapshot);
     if (json != NULL) {
-        pu_client_publish_key(bridge->client, "zigbee_event/pepeunit", json);
+        pu_client_publish_to_topics(bridge->client, "zigbee_event/pepeunit", json);
         pu_client_set_state_storage(bridge->client, json);
         free(json);
     }
@@ -405,7 +405,7 @@ static void rx_task(void *argument)
         char *json = cJSON_PrintUnformatted(root);
         cJSON_Delete(root);
         if (json != NULL) {
-            pu_client_publish_key(bridge->client, "zigbee_event/pepeunit", json);
+            pu_client_publish_to_topics(bridge->client, "zigbee_event/pepeunit", json);
             free(json);
         }
     }

@@ -18,6 +18,5 @@ esp_err_t pu_config_store_init(void);
 bool pu_config_is_provisioned(void);
 esp_err_t pu_config_import_staging(void);
 esp_err_t pu_config_erase_staging(void);
+esp_err_t pu_config_mirror_nvs_to_staging(bool env, bool schema);
 esp_err_t pu_config_mark_provisioned(void);
-esp_err_t pu_config_load_json(const char *key, size_t max_size, char **json, size_t *length);
-esp_err_t pu_config_save_json(const char *key, size_t max_size, const char *json, size_t length);
