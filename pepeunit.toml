@@ -23,20 +23,22 @@ ZIGBEE_DEFAULT_TX_RADIUS = "Максимальное число Zigbee hops, 0 �
 ZIGBEE_DEFAULT_TX_ACK = "Запрашивать APS ACK по умолчанию"
 
 [topic_assignment]
-"zigbee_command/pepeunit" = "Принимает команды aps_send, permit_join и registry_sync"
-"zigbee_event/pepeunit" = "Публикует APS frames, registry, network events и ошибки; назначение определяется полем type"
+"zigbee_command/pepeunit" = "Команды permit_join, remove_device, get_state и aps_send"
+"zigbee_state/pepeunit" = "Состав доверенных устройств и параметры сети; тот же JSON пишется в Pepeunit storage"
+"zigbee_event/pepeunit" = "Сырые APS кадры и статусы команд; в кадре указаны source_address и source_ieee"
 
 [work_algorithm]
 steps = [
     "При первом старте проверить и импортировать env.json и schema.json из staging-разделов flash",
     "После проверки сохранить конфигурацию в NVS; при обновлении env/schema зеркалировать её обратно в staging",
-    "Восстановить Zigbee network state и registry из локальной NVS",
+    "Восстановить локальный кэш доверенных устройств из NVS",
     "Запустить Zigbee Coordinator и сформировать сеть при первом старте",
     "Подключиться к Wi-Fi и MQTT с JWT в качестве username",
+    "После MQTT восстановить состав сети из Pepeunit storage и опубликовать zigbee_state/pepeunit",
     "Подписаться на системные и Zigbee input topics",
     "Передавать APS/ZCL команды из MQTT в Zigbee сеть",
-    "Публиковать адресованные Coordinator APS frames и network events в MQTT",
-    "Периодически сохранять registry через Pepeunit state storage",
+    "Публиковать сырые APS кадры в zigbee_event/pepeunit с IEEE отправителя",
+    "Хранить доверенный состав сети в Pepeunit storage и публиковать его в zigbee_state/pepeunit",
     "Обновлять compiled firmware через inactive OTA slot и bootloader rollback"
 ]
 

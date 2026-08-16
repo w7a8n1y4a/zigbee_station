@@ -13,6 +13,7 @@
         "zigbee_command/pepeunit"
     ],
     "output_topic": [
-        "zigbee_event/pepeunit"
+        "zigbee_event/pepeunit",
+        "zigbee_state/pepeunit"
     ]
 }

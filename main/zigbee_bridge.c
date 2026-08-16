@@ -3,6 +3,7 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cJSON.h"
 #include "esp_check.h"
@@ -10,6 +11,8 @@
 #include "esp_timer.h"
 #include "aps/esp_zigbee_aps.h"
 #include "esp_zigbee_core.h"
+#include "nwk/esp_zigbee_nwk.h"
+#include "zdo/esp_zigbee_zdo_command.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -25,6 +28,7 @@
 
 static const char *TAG = "zigbee_bridge";
 static zigbee_bridge_t *s_bridge;
+static TaskHandle_t s_sync_task;
 
 typedef struct {
     uint8_t dst_addr_mode;
@@ -49,6 +53,8 @@ typedef struct {
     uint16_t profile_id;
     uint16_t cluster_id;
     uint16_t payload_length;
+    bool has_source_ieee;
+    uint8_t source_ieee[8];
     uint8_t payload[ZIGBEE_MAX_ASDU];
 } rx_frame_t;
 
@@ -70,6 +76,7 @@ struct zigbee_bridge {
     QueueHandle_t rx_queue;
     SemaphoreHandle_t registry_lock;
     cJSON *registry;
+    int64_t permit_join_until_ms;
 };
 
 typedef struct {
@@ -173,7 +180,7 @@ static void registry_load(zigbee_bridge_t *bridge)
     if (!cJSON_IsObject(bridge->registry)) {
         cJSON_Delete(bridge->registry);
         bridge->registry = cJSON_CreateObject();
-        cJSON_AddNumberToObject(bridge->registry, "version", 1);
+        cJSON_AddNumberToObject(bridge->registry, "version", 2);
         cJSON_AddArrayToObject(bridge->registry, "devices");
     }
 }
@@ -194,75 +201,191 @@ static void publish_event(zigbee_bridge_t *bridge, const char *event_name, cJSON
     }
 }
 
-static void publish_registry_snapshot(zigbee_bridge_t *bridge)
+static cJSON *registry_devices(zigbee_bridge_t *bridge)
 {
-    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
-    cJSON *snapshot = cJSON_Duplicate(bridge->registry, true);
-    xSemaphoreGive(bridge->registry_lock);
-    if (snapshot == NULL) {
-        return;
+    cJSON *devices = cJSON_GetObjectItemCaseSensitive(bridge->registry, "devices");
+    if (cJSON_IsArray(devices)) {
+        return devices;
     }
-    cJSON_AddStringToObject(snapshot, "type", "registry");
-    char *json = cJSON_PrintUnformatted(snapshot);
-    cJSON_Delete(snapshot);
-    if (json != NULL) {
-        pu_client_publish_to_topics(bridge->client, "zigbee_event/pepeunit", json);
-        pu_client_set_state_storage(bridge->client, json);
-        free(json);
-    }
+    cJSON_DeleteItemFromObjectCaseSensitive(bridge->registry, "devices");
+    return cJSON_AddArrayToObject(bridge->registry, "devices");
 }
 
-static void registry_upsert(zigbee_bridge_t *bridge, uint16_t short_address, const uint8_t ieee[8])
+static bool ieee_equal(const char *left, const char *right)
 {
-    char *ieee_hex = hex_encode(ieee, 8);
-    if (ieee_hex == NULL) {
-        free(ieee_hex);
-        return;
-    }
+    return left != NULL && right != NULL && strcasecmp(left, right) == 0;
+}
 
-    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
-    cJSON *devices = cJSON_GetObjectItemCaseSensitive(bridge->registry, "devices");
-    if (!cJSON_IsArray(devices)) {
-        xSemaphoreGive(bridge->registry_lock);
-        free(ieee_hex);
-        return;
+static cJSON *registry_find_by_ieee(zigbee_bridge_t *bridge, const char *ieee_hex)
+{
+    if (ieee_hex == NULL) {
+        return NULL;
     }
     cJSON *device = NULL;
-    cJSON_ArrayForEach(device, devices) {
+    cJSON_ArrayForEach(device, registry_devices(bridge)) {
         cJSON *stored_ieee = cJSON_GetObjectItemCaseSensitive(device, "ieee");
-        if (cJSON_IsString(stored_ieee) && strcmp(stored_ieee->valuestring, ieee_hex) == 0) {
-            break;
+        if (cJSON_IsString(stored_ieee) && ieee_equal(stored_ieee->valuestring, ieee_hex)) {
+            return device;
         }
     }
-    if (device == NULL) {
-        device = cJSON_CreateObject();
-        cJSON_AddStringToObject(device, "ieee", ieee_hex);
-        cJSON_AddArrayToObject(device, "endpoints");
-        cJSON_AddItemToArray(devices, device);
-    }
-    cJSON_DeleteItemFromObjectCaseSensitive(device, "short_address");
-    cJSON_AddNumberToObject(device, "short_address", short_address);
-    cJSON_DeleteItemFromObjectCaseSensitive(device, "last_seen_ms");
-    cJSON_AddNumberToObject(device, "last_seen_ms", (double)(esp_timer_get_time() / 1000));
-    registry_save(bridge);
-
-    cJSON *copy = cJSON_Duplicate(device, true);
-    xSemaphoreGive(bridge->registry_lock);
-    publish_event(bridge, "device_announce", copy);
-    free(ieee_hex);
+    return NULL;
 }
 
 static cJSON *registry_find_by_short(zigbee_bridge_t *bridge, uint16_t short_address)
 {
-    cJSON *devices = cJSON_GetObjectItemCaseSensitive(bridge->registry, "devices");
     cJSON *device = NULL;
-    cJSON_ArrayForEach(device, devices) {
+    cJSON_ArrayForEach(device, registry_devices(bridge)) {
         cJSON *stored_address = cJSON_GetObjectItemCaseSensitive(device, "short_address");
         if (cJSON_IsNumber(stored_address) && stored_address->valueint == short_address) {
             return device;
         }
     }
     return NULL;
+}
+
+static void set_json_string(cJSON *object, const char *key, const char *value)
+{
+    cJSON_DeleteItemFromObjectCaseSensitive(object, key);
+    cJSON_AddStringToObject(object, key, value);
+}
+
+static void set_json_number(cJSON *object, const char *key, double value)
+{
+    cJSON_DeleteItemFromObjectCaseSensitive(object, key);
+    cJSON_AddNumberToObject(object, key, value);
+}
+
+static cJSON *build_network_object(zigbee_bridge_t *bridge)
+{
+    cJSON *network = cJSON_CreateObject();
+    if (network == NULL) {
+        return NULL;
+    }
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    int64_t remaining = 0;
+    if (bridge->permit_join_until_ms > now_ms) {
+        remaining = (bridge->permit_join_until_ms - now_ms + 999) / 1000;
+        if (remaining > 254) {
+            remaining = 254;
+        }
+    }
+
+    uint8_t channel = bridge->settings.channel;
+    uint16_t pan_id = 0;
+    uint16_t coordinator_short = 0;
+    uint8_t ext_pan[8] = {0};
+    uint8_t coordinator_ieee[8] = {0};
+    bool have_radio = false;
+    if (esp_zb_lock_acquire(pdMS_TO_TICKS(100))) {
+        channel = esp_zb_get_current_channel();
+        pan_id = esp_zb_get_pan_id();
+        coordinator_short = esp_zb_get_short_address();
+        esp_zb_get_extended_pan_id(ext_pan);
+        esp_zb_get_long_address(coordinator_ieee);
+        have_radio = true;
+        esp_zb_lock_release();
+    }
+
+    cJSON_AddNumberToObject(network, "channel", channel);
+    cJSON_AddNumberToObject(network, "permit_join_seconds", remaining);
+    if (have_radio) {
+        cJSON_AddNumberToObject(network, "pan_id", pan_id);
+        cJSON_AddNumberToObject(network, "coordinator_short_address", coordinator_short);
+        char *ext_hex = hex_encode(ext_pan, sizeof(ext_pan));
+        char *ieee_hex = hex_encode(coordinator_ieee, sizeof(coordinator_ieee));
+        if (ext_hex != NULL) {
+            cJSON_AddStringToObject(network, "extended_pan_id", ext_hex);
+        }
+        if (ieee_hex != NULL) {
+            cJSON_AddStringToObject(network, "coordinator_ieee", ieee_hex);
+        }
+        free(ext_hex);
+        free(ieee_hex);
+    }
+    return network;
+}
+
+static void registry_commit_locked(zigbee_bridge_t *bridge)
+{
+    cJSON_DeleteItemFromObjectCaseSensitive(bridge->registry, "version");
+    cJSON_AddNumberToObject(bridge->registry, "version", 2);
+    registry_save(bridge);
+}
+
+static void request_state_publish(void)
+{
+    if (s_sync_task != NULL) {
+        xTaskNotifyGive(s_sync_task);
+    }
+}
+
+static void persist_and_publish_state(zigbee_bridge_t *bridge)
+{
+    if (bridge == NULL) {
+        return;
+    }
+    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
+    registry_commit_locked(bridge);
+    cJSON *devices = cJSON_Duplicate(registry_devices(bridge), true);
+    xSemaphoreGive(bridge->registry_lock);
+    if (devices == NULL) {
+        return;
+    }
+
+    cJSON *state = cJSON_CreateObject();
+    if (state == NULL) {
+        cJSON_Delete(devices);
+        return;
+    }
+    cJSON_AddStringToObject(state, "type", "network_state");
+    cJSON_AddNumberToObject(state, "version", 2);
+    cJSON_AddNumberToObject(state, "updated_ms", (double)(esp_timer_get_time() / 1000));
+    cJSON *network = build_network_object(bridge);
+    if (network != NULL) {
+        cJSON_AddItemToObject(state, "network", network);
+    }
+    cJSON_AddItemToObject(state, "devices", devices);
+    char *json = cJSON_PrintUnformatted(state);
+    cJSON_Delete(state);
+    if (json == NULL) {
+        return;
+    }
+    pu_client_publish_to_topics(bridge->client, "zigbee_state/pepeunit", json);
+    pu_client_set_state_storage(bridge->client, json);
+    free(json);
+}
+
+static void registry_upsert(zigbee_bridge_t *bridge, uint16_t short_address, const uint8_t ieee[8])
+{
+    char *ieee_hex = hex_encode(ieee, 8);
+    if (ieee_hex == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
+    cJSON *devices = registry_devices(bridge);
+    if (!cJSON_IsArray(devices)) {
+        xSemaphoreGive(bridge->registry_lock);
+        free(ieee_hex);
+        return;
+    }
+    cJSON *device = registry_find_by_ieee(bridge, ieee_hex);
+    if (device == NULL) {
+        device = cJSON_CreateObject();
+        cJSON_AddStringToObject(device, "ieee", ieee_hex);
+        cJSON_AddTrueToObject(device, "trusted");
+        cJSON_AddArrayToObject(device, "endpoints");
+        cJSON_AddItemToArray(devices, device);
+    }
+    set_json_number(device, "short_address", short_address);
+    set_json_string(device, "status", "joined");
+    cJSON_DeleteItemFromObjectCaseSensitive(device, "trusted");
+    cJSON_AddTrueToObject(device, "trusted");
+    set_json_number(device, "last_seen_ms", (double)(esp_timer_get_time() / 1000));
+    registry_commit_locked(bridge);
+    xSemaphoreGive(bridge->registry_lock);
+    request_state_publish();
+    free(ieee_hex);
 }
 
 static void simple_descriptor_callback(
@@ -311,10 +434,9 @@ static void simple_descriptor_callback(
                         descriptor->app_cluster_list[descriptor->app_input_cluster_count + index]));
             }
             cJSON_AddItemToArray(endpoints, endpoint);
-            registry_save(context->bridge);
-            cJSON *copy = cJSON_Duplicate(device, true);
+            registry_commit_locked(context->bridge);
             xSemaphoreGive(context->bridge->registry_lock);
-            publish_event(context->bridge, "device_interview", copy);
+            request_state_publish();
         } else {
             xSemaphoreGive(context->bridge->registry_lock);
         }
@@ -377,6 +499,9 @@ static bool aps_indication_handler(esp_zb_apsde_data_ind_t indication)
         .payload_length = (uint16_t)indication.asdu_length,
     };
     memcpy(frame.payload, indication.asdu, frame.payload_length);
+    if (esp_zb_ieee_address_by_short(frame.src_short_addr, frame.source_ieee) == ESP_OK) {
+        frame.has_source_ieee = true;
+    }
     if (xQueueSend(s_bridge->rx_queue, &frame, 0) != pdPASS) {
         ESP_LOGW(TAG, "RX queue full; dropping APS frame");
     }
@@ -392,6 +517,27 @@ static void rx_task(void *argument)
         cJSON_AddStringToObject(root, "type", "aps_received");
         cJSON_AddNumberToObject(root, "status", frame.status);
         cJSON_AddNumberToObject(root, "source_address", frame.src_short_addr);
+        char *source_ieee = NULL;
+        if (frame.has_source_ieee) {
+            source_ieee = hex_encode(frame.source_ieee, sizeof(frame.source_ieee));
+        }
+        xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
+        cJSON *device = source_ieee != NULL
+                            ? registry_find_by_ieee(bridge, source_ieee)
+                            : registry_find_by_short(bridge, frame.src_short_addr);
+        if (device != NULL) {
+            cJSON *stored_ieee = cJSON_GetObjectItemCaseSensitive(device, "ieee");
+            if (source_ieee == NULL && cJSON_IsString(stored_ieee)) {
+                source_ieee = strdup(stored_ieee->valuestring);
+            }
+            set_json_string(device, "status", "joined");
+            set_json_number(device, "last_seen_ms", (double)(esp_timer_get_time() / 1000));
+        }
+        xSemaphoreGive(bridge->registry_lock);
+        if (source_ieee != NULL) {
+            cJSON_AddStringToObject(root, "source_ieee", source_ieee);
+            free(source_ieee);
+        }
         cJSON_AddNumberToObject(root, "destination_address", frame.dst_short_addr);
         cJSON_AddNumberToObject(root, "source_endpoint", frame.src_endpoint);
         cJSON_AddNumberToObject(root, "destination_endpoint", frame.dst_endpoint);
@@ -555,7 +701,114 @@ esp_err_t zigbee_bridge_permit_join(zigbee_bridge_t *bridge, uint16_t seconds)
     esp_zb_lock_acquire(portMAX_DELAY);
     esp_err_t err = esp_zb_bdb_open_network((uint8_t)seconds);
     esp_zb_lock_release();
+    if (err == ESP_OK) {
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        bridge->permit_join_until_ms = seconds == 0 ? 0 : now_ms + (int64_t)seconds * 1000;
+        request_state_publish();
+    }
     return err;
+}
+
+static void leave_callback(esp_zb_zdp_status_t status, void *user_ctx)
+{
+    char *ieee_hex = user_ctx;
+    if (s_bridge != NULL) {
+        pu_client_log(s_bridge->client, status == ESP_ZB_ZDP_STATUS_SUCCESS ? PU_LOG_INFO : PU_LOG_WARNING,
+                      "Leave request for %s: %d", ieee_hex == NULL ? "?" : ieee_hex, (int)status);
+    }
+    free(ieee_hex);
+}
+
+static bool parse_ieee_or_short(cJSON *root, char **ieee_hex, uint16_t *short_address)
+{
+    cJSON *ieee = cJSON_GetObjectItemCaseSensitive(root, "ieee");
+    cJSON *address = cJSON_GetObjectItemCaseSensitive(root, "short_address");
+    *ieee_hex = NULL;
+    *short_address = 0xFFFF;
+    if (cJSON_IsString(ieee) && ieee->valuestring != NULL) {
+        uint8_t raw[8];
+        size_t length = 0;
+        if (hex_decode(ieee->valuestring, raw, sizeof(raw), &length) != ESP_OK || length != 8) {
+            return false;
+        }
+        *ieee_hex = hex_encode(raw, sizeof(raw));
+        return *ieee_hex != NULL;
+    }
+    if (cJSON_IsNumber(address) && address->valueint >= 0 && address->valueint <= 0xFFF7) {
+        *short_address = (uint16_t)address->valueint;
+        return true;
+    }
+    return false;
+}
+
+static esp_err_t remove_trusted_device(zigbee_bridge_t *bridge, const char *ieee_hex,
+                                       uint16_t short_address)
+{
+    uint8_t ieee[8] = {0};
+    size_t ieee_length = 0;
+    char *resolved_ieee = ieee_hex != NULL ? strdup(ieee_hex) : NULL;
+    uint16_t resolved_short = short_address;
+
+    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
+    cJSON *devices = registry_devices(bridge);
+    int index = 0;
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, devices) {
+        cJSON *stored_ieee = cJSON_GetObjectItemCaseSensitive(item, "ieee");
+        cJSON *stored_short = cJSON_GetObjectItemCaseSensitive(item, "short_address");
+        bool match_ieee = resolved_ieee != NULL && cJSON_IsString(stored_ieee) &&
+                          ieee_equal(stored_ieee->valuestring, resolved_ieee);
+        bool match_short = resolved_short != 0xFFFF && cJSON_IsNumber(stored_short) &&
+                           stored_short->valueint == resolved_short;
+        if (match_ieee || (resolved_ieee == NULL && match_short)) {
+            if (resolved_ieee == NULL && cJSON_IsString(stored_ieee)) {
+                resolved_ieee = strdup(stored_ieee->valuestring);
+            }
+            if (cJSON_IsNumber(stored_short)) {
+                resolved_short = (uint16_t)stored_short->valueint;
+            }
+            cJSON_DeleteItemFromArray(devices, index);
+            registry_commit_locked(bridge);
+            break;
+        }
+        ++index;
+    }
+    xSemaphoreGive(bridge->registry_lock);
+
+    if (resolved_ieee == NULL && ieee_hex != NULL) {
+        resolved_ieee = strdup(ieee_hex);
+    }
+    if (resolved_ieee == NULL && resolved_short != 0xFFFF &&
+        esp_zb_lock_acquire(pdMS_TO_TICKS(200))) {
+        uint8_t raw[8];
+        if (esp_zb_ieee_address_by_short(resolved_short, raw) == ESP_OK) {
+            resolved_ieee = hex_encode(raw, sizeof(raw));
+        }
+        esp_zb_lock_release();
+    }
+    if (resolved_ieee == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (hex_decode(resolved_ieee, ieee, sizeof(ieee), &ieee_length) != ESP_OK || ieee_length != 8) {
+        free(resolved_ieee);
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (resolved_short == 0xFFFF && esp_zb_lock_acquire(pdMS_TO_TICKS(200))) {
+        resolved_short = esp_zb_address_short_by_ieee(ieee);
+        esp_zb_lock_release();
+    }
+
+    esp_zb_zdo_mgmt_leave_req_param_t request = {0};
+    memcpy(request.device_address, ieee, sizeof(ieee));
+    request.dst_nwk_addr = resolved_short == 0xFFFF ? 0x0000 : resolved_short;
+    request.remove_children = 0;
+    request.rejoin = 0;
+    esp_zb_lock_acquire(portMAX_DELAY);
+    esp_zb_zdo_device_leave_req(&request, leave_callback, resolved_ieee);
+    resolved_ieee = NULL;
+    esp_zb_lock_release();
+    request_state_publish();
+    return ESP_OK;
 }
 
 void zigbee_bridge_handle_mqtt(
@@ -597,14 +850,106 @@ void zigbee_bridge_handle_mqtt(
         cJSON_AddNumberToObject(data, "seconds", duration);
         cJSON_AddStringToObject(data, "status", esp_err_to_name(err));
         publish_event(bridge, "permit_join", data);
-    } else if (strcmp(type->valuestring, "registry_sync") == 0) {
-        publish_registry_snapshot(bridge);
+    } else if (strcmp(type->valuestring, "remove_device") == 0) {
+        char *ieee_hex = NULL;
+        uint16_t short_address = 0xFFFF;
+        if (!parse_ieee_or_short(root, &ieee_hex, &short_address)) {
+            publish_event(bridge, "command_rejected",
+                          cJSON_CreateString("remove_device requires ieee or short_address"));
+        } else {
+            esp_err_t err = remove_trusted_device(bridge, ieee_hex, short_address);
+            cJSON *data = cJSON_CreateObject();
+            if (ieee_hex != NULL) {
+                cJSON_AddStringToObject(data, "ieee", ieee_hex);
+            }
+            if (short_address != 0xFFFF) {
+                cJSON_AddNumberToObject(data, "short_address", short_address);
+            }
+            cJSON_AddStringToObject(data, "status", esp_err_to_name(err));
+            publish_event(bridge, "remove_device", data);
+        }
+        free(ieee_hex);
+    } else if (strcmp(type->valuestring, "get_state") == 0 ||
+               strcmp(type->valuestring, "registry_sync") == 0) {
+        request_state_publish();
     } else {
         cJSON *data = cJSON_CreateObject();
         cJSON_AddStringToObject(data, "command_type", type->valuestring);
         publish_event(bridge, "command_rejected", data);
     }
     cJSON_Delete(root);
+}
+
+static cJSON *unwrap_remote_state(cJSON *remote)
+{
+    if (remote == NULL) {
+        return NULL;
+    }
+    if (cJSON_IsString(remote)) {
+        cJSON *nested = cJSON_Parse(remote->valuestring);
+        cJSON_Delete(remote);
+        return nested;
+    }
+    if (cJSON_IsObject(remote)) {
+        if (cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(remote, "devices"))) {
+            return remote;
+        }
+        cJSON *wrapped = cJSON_GetObjectItemCaseSensitive(remote, "state");
+        if (cJSON_IsString(wrapped)) {
+            cJSON *nested = cJSON_Parse(wrapped->valuestring);
+            cJSON_Delete(remote);
+            return nested;
+        }
+        if (cJSON_IsObject(wrapped)) {
+            cJSON *nested = cJSON_DetachItemFromObjectCaseSensitive(remote, "state");
+            cJSON_Delete(remote);
+            return nested;
+        }
+    }
+    return remote;
+}
+
+static void merge_remote_devices(zigbee_bridge_t *bridge, cJSON *remote)
+{
+    cJSON *remote_devices = cJSON_IsObject(remote)
+                                ? cJSON_GetObjectItemCaseSensitive(remote, "devices")
+                                : NULL;
+    if (!cJSON_IsArray(remote_devices)) {
+        return;
+    }
+    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
+    cJSON *local_devices = registry_devices(bridge);
+    cJSON *remote_device = NULL;
+    cJSON_ArrayForEach(remote_device, remote_devices) {
+        cJSON *ieee = cJSON_GetObjectItemCaseSensitive(remote_device, "ieee");
+        if (!cJSON_IsString(ieee)) {
+            continue;
+        }
+        cJSON *local = registry_find_by_ieee(bridge, ieee->valuestring);
+        if (local == NULL) {
+            cJSON *copy = cJSON_Duplicate(remote_device, true);
+            if (copy != NULL) {
+                cJSON_DeleteItemFromObjectCaseSensitive(copy, "trusted");
+                cJSON_AddTrueToObject(copy, "trusted");
+                if (cJSON_GetObjectItemCaseSensitive(copy, "status") == NULL) {
+                    cJSON_AddStringToObject(copy, "status", "unknown");
+                }
+                cJSON_AddItemToArray(local_devices, copy);
+            }
+            continue;
+        }
+        cJSON *remote_endpoints = cJSON_GetObjectItemCaseSensitive(remote_device, "endpoints");
+        cJSON *local_endpoints = cJSON_GetObjectItemCaseSensitive(local, "endpoints");
+        if (cJSON_IsArray(remote_endpoints) &&
+            (!cJSON_IsArray(local_endpoints) || cJSON_GetArraySize(local_endpoints) == 0)) {
+            cJSON_DeleteItemFromObjectCaseSensitive(local, "endpoints");
+            cJSON_AddItemToObject(local, "endpoints", cJSON_Duplicate(remote_endpoints, true));
+        }
+        cJSON_DeleteItemFromObjectCaseSensitive(local, "trusted");
+        cJSON_AddTrueToObject(local, "trusted");
+    }
+    registry_commit_locked(bridge);
+    xSemaphoreGive(bridge->registry_lock);
 }
 
 static void registry_sync_task(void *argument)
@@ -614,54 +959,21 @@ static void registry_sync_task(void *argument)
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 
-    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
-    cJSON *local_devices = cJSON_GetObjectItemCaseSensitive(bridge->registry, "devices");
-    bool should_restore = cJSON_IsArray(local_devices) && cJSON_GetArraySize(local_devices) == 0;
-    xSemaphoreGive(bridge->registry_lock);
-    if (should_restore) {
-        char *remote_state = NULL;
-        size_t remote_length = 0;
-        if (pu_client_get_state_storage(bridge->client, &remote_state, &remote_length) == ESP_OK &&
-            remote_state != NULL && remote_length > 0) {
-            cJSON *remote = cJSON_ParseWithLength(remote_state, remote_length);
-            if (cJSON_IsString(remote)) {
-                cJSON *nested = cJSON_Parse(remote->valuestring);
-                cJSON_Delete(remote);
-                remote = nested;
-            } else if (cJSON_IsObject(remote)) {
-                cJSON *wrapped = cJSON_GetObjectItemCaseSensitive(remote, "state");
-                if (cJSON_IsString(wrapped)) {
-                    cJSON *nested = cJSON_Parse(wrapped->valuestring);
-                    cJSON_Delete(remote);
-                    remote = nested;
-                }
-            }
-            cJSON *remote_devices = cJSON_IsObject(remote)
-                                        ? cJSON_GetObjectItemCaseSensitive(remote, "devices")
-                                        : NULL;
-            if (cJSON_IsArray(remote_devices)) {
-                xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
-                cJSON_Delete(bridge->registry);
-                bridge->registry = remote;
-                remote = NULL;
-                registry_save(bridge);
-                xSemaphoreGive(bridge->registry_lock);
-                publish_event(bridge, "registry_restored", NULL);
-            }
-            cJSON_Delete(remote);
-        }
-        free(remote_state);
+    char *remote_state = NULL;
+    size_t remote_length = 0;
+    if (pu_client_get_state_storage(bridge->client, &remote_state, &remote_length) == ESP_OK &&
+        remote_state != NULL && remote_length > 0) {
+        cJSON *remote = unwrap_remote_state(cJSON_ParseWithLength(remote_state, remote_length));
+        merge_remote_devices(bridge, remote);
+        cJSON_Delete(remote);
     }
+    free(remote_state);
+    persist_and_publish_state(bridge);
 
+    uint32_t interval_ms = bridge->settings.registry_sync_interval_seconds * 1000U;
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(bridge->settings.registry_sync_interval_seconds * 1000U));
-        xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
-        char *registry = cJSON_PrintUnformatted(bridge->registry);
-        xSemaphoreGive(bridge->registry_lock);
-        if (registry != NULL) {
-            pu_client_set_state_storage(bridge->client, registry);
-            free(registry);
-        }
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(interval_ms));
+        persist_and_publish_state(bridge);
     }
 }
 
@@ -687,7 +999,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
             ESP_LOGI(TAG, "Forming Zigbee network");
             esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_FORMATION);
         } else if (status == ESP_OK) {
-            publish_event(s_bridge, "network_restored", NULL);
+            request_state_publish();
         }
         break;
     case ESP_ZB_BDB_SIGNAL_FORMATION:
@@ -700,14 +1012,37 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
         break;
     case ESP_ZB_BDB_SIGNAL_STEERING:
         if (status == ESP_OK) {
-            publish_event(s_bridge, "network_ready", NULL);
+            request_state_publish();
         }
         break;
     case ESP_ZB_ZDO_SIGNAL_DEVICE_ANNCE: {
+        if (s_bridge == NULL) {
+            break;
+        }
         esp_zb_zdo_signal_device_annce_params_t *params =
             esp_zb_app_signal_get_params(signal_type_ptr);
         registry_upsert(s_bridge, params->device_short_addr, params->ieee_addr);
         start_device_interview(s_bridge, params->device_short_addr);
+        break;
+    }
+    case ESP_ZB_ZDO_SIGNAL_LEAVE_INDICATION: {
+        if (s_bridge == NULL) {
+            break;
+        }
+        esp_zb_zdo_signal_leave_indication_params_t *params =
+            esp_zb_app_signal_get_params(signal_type_ptr);
+        char *ieee_hex = hex_encode(params->device_addr, sizeof(params->device_addr));
+        xSemaphoreTake(s_bridge->registry_lock, portMAX_DELAY);
+        cJSON *device = ieee_hex != NULL
+                            ? registry_find_by_ieee(s_bridge, ieee_hex)
+                            : registry_find_by_short(s_bridge, params->short_addr);
+        if (device != NULL) {
+            set_json_string(device, "status", params->rejoin ? "rejoining" : "left");
+            registry_commit_locked(s_bridge);
+        }
+        xSemaphoreGive(s_bridge->registry_lock);
+        free(ieee_hex);
+        request_state_publish();
         break;
     }
     default:
@@ -835,7 +1170,7 @@ esp_err_t zigbee_bridge_start(zigbee_bridge_t *bridge)
     if (xTaskCreate(zigbee_task, "zigbee", 8192, bridge, 5, NULL) != pdPASS ||
         xTaskCreate(tx_task, "zigbee_tx", 4096, bridge, 5, NULL) != pdPASS ||
         xTaskCreate(rx_task, "zigbee_rx", 6144, bridge, 5, NULL) != pdPASS ||
-        xTaskCreate(registry_sync_task, "registry_sync", 6144, bridge, 3, NULL) != pdPASS) {
+        xTaskCreate(registry_sync_task, "registry_sync", 8192, bridge, 3, &s_sync_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
