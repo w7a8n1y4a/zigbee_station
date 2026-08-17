@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "app_main.c"
         "config_store.c"
+        "unit_log.c"
         "zigbee_bridge.c"
     INCLUDE_DIRS "."
     REQUIRES

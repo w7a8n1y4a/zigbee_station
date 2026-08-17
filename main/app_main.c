@@ -11,6 +11,7 @@
 
 #include "config_store.h"
 #include "pu_client.h"
+#include "unit_log.h"
 #include "zigbee_bridge.h"
 
 /* ESP-IDF 5.4 exports this symbol but omits its prototype from esp_coex_i154.h. */
@@ -21,16 +22,16 @@ static const char *TAG = "app";
 static void handle_client_config_reload(
     pu_client_t *client, bool env_changed, bool schema_changed, void *context)
 {
+    (void)client;
     (void)context;
     esp_err_t err = pu_config_mirror_nvs_to_staging(env_changed, schema_changed);
     if (err != ESP_OK) {
-        pu_client_log(client, PU_LOG_ERROR,
-                      "Failed to replace flash staging: env=%d schema=%d (%s)",
-                      env_changed, schema_changed, esp_err_to_name(err));
+        unit_log(PU_LOG_ERROR, "Failed to replace flash staging: env=%d schema=%d (%s)",
+                 env_changed, schema_changed, esp_err_to_name(err));
         return;
     }
-    pu_client_log(client, PU_LOG_INFO, "Replaced flash config: env=%d schema=%d",
-                  env_changed, schema_changed);
+    unit_log(PU_LOG_INFO, "Replaced flash config: env=%d schema=%d",
+             env_changed, schema_changed);
 }
 
 static esp_err_t init_xiao_onboard_antenna(void)
@@ -45,7 +46,7 @@ static esp_err_t init_xiao_onboard_antenna(void)
     ESP_RETURN_ON_ERROR(
         gpio_set_direction(GPIO_NUM_14, GPIO_MODE_OUTPUT), TAG, "configure antenna select pin");
     ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_NUM_14, 0), TAG, "select onboard antenna");
-    ESP_LOGI(TAG, "XIAO ESP32-C6 onboard antenna enabled");
+    unit_log(PU_LOG_INFO, "XIAO ESP32-C6 onboard antenna enabled");
     return ESP_OK;
 }
 
@@ -66,7 +67,7 @@ void app_main(void)
     ESP_ERROR_CHECK(pu_config_store_init());
     bool imported_staging = false;
     if (!pu_config_is_provisioned()) {
-        ESP_LOGI(TAG, "Importing env.json and schema.json from flash staging partitions");
+        unit_log(PU_LOG_INFO, "Importing env.json and schema.json from flash staging partitions");
         ESP_ERROR_CHECK(pu_config_import_staging());
         imported_staging = true;
     }
@@ -81,7 +82,7 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(esp_zb_platform_config(&zigbee_platform));
     ESP_ERROR_CHECK(esp_coex_wifi_i154_enable());
-    ESP_LOGI(TAG, "Wi-Fi/IEEE 802.15.4 coexistence enabled");
+    unit_log(PU_LOG_INFO, "Wi-Fi/IEEE 802.15.4 coexistence enabled");
 
     pu_client_t *client = NULL;
     pu_client_config_t client_config = PU_CLIENT_CONFIG_DEFAULT();
@@ -103,12 +104,14 @@ void app_main(void)
     ESP_ERROR_CHECK(zigbee_bridge_create(client, &bridge));
     esp_err_t client_start_err = pu_client_start(client);
     if (client_start_err != ESP_OK) {
-        ESP_LOGE(TAG, "Pepeunit client startup failed: %s; restarting in 10 seconds",
+        unit_log_bind(client);
+        unit_log(PU_LOG_ERROR, "Pepeunit client startup failed: %s; restarting in 10 seconds",
                  esp_err_to_name(client_start_err));
         vTaskDelay(pdMS_TO_TICKS(10000));
         esp_restart();
         return;
     }
+    unit_log_bind(client);
     ESP_ERROR_CHECK(zigbee_bridge_start(bridge));
 
     const esp_partition_t *running = esp_ota_get_running_partition();
@@ -116,6 +119,6 @@ void app_main(void)
     if (esp_ota_get_state_partition(running, &state) == ESP_OK &&
         state == ESP_OTA_IMG_PENDING_VERIFY) {
         ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
-        ESP_LOGI(TAG, "New firmware confirmed after successful startup");
+        unit_log(PU_LOG_INFO, "New firmware confirmed after successful startup");
     }
 }

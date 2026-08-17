@@ -7,8 +7,8 @@
 
 #include "cJSON.h"
 #include "esp_check.h"
-#include "esp_log.h"
 #include "esp_timer.h"
+#include "unit_log.h"
 #include "aps/esp_zigbee_aps.h"
 #include "esp_zigbee_core.h"
 #include "nwk/esp_zigbee_nwk.h"
@@ -25,8 +25,8 @@
 #define REGISTRY_KEY "devices"
 #define REGISTRY_MAX_BYTES (24U * 1024U)
 #define ZIGBEE_MAX_ASDU 255
+#define COMMAND_QUEUE_SIZE 8
 
-static const char *TAG = "zigbee_bridge";
 static zigbee_bridge_t *s_bridge;
 static TaskHandle_t s_sync_task;
 
@@ -69,11 +69,17 @@ typedef struct {
     bool default_ack;
 } zigbee_settings_t;
 
+typedef struct {
+    uint8_t *payload;
+    size_t length;
+} cmd_message_t;
+
 struct zigbee_bridge {
     pu_client_t *client;
     zigbee_settings_t settings;
     QueueHandle_t tx_queue;
     QueueHandle_t rx_queue;
+    QueueHandle_t cmd_queue;
     SemaphoreHandle_t registry_lock;
     cJSON *registry;
     int64_t permit_join_until_ms;
@@ -345,6 +351,7 @@ static void persist_and_publish_state(zigbee_bridge_t *bridge)
         cJSON_AddItemToObject(state, "network", network);
     }
     cJSON_AddItemToObject(state, "devices", devices);
+    int device_count = cJSON_GetArraySize(devices);
     char *json = cJSON_PrintUnformatted(state);
     cJSON_Delete(state);
     if (json == NULL) {
@@ -352,6 +359,7 @@ static void persist_and_publish_state(zigbee_bridge_t *bridge)
     }
     pu_client_publish_to_topics(bridge->client, "zigbee_state/pepeunit", json);
     pu_client_set_state_storage(bridge->client, json);
+    unit_log(PU_LOG_INFO, "Network state published: %d trusted device(s)", device_count);
     free(json);
 }
 
@@ -384,6 +392,7 @@ static void registry_upsert(zigbee_bridge_t *bridge, uint16_t short_address, con
     set_json_number(device, "last_seen_ms", (double)(esp_timer_get_time() / 1000));
     registry_commit_locked(bridge);
     xSemaphoreGive(bridge->registry_lock);
+    unit_log(PU_LOG_INFO, "Device joined: ieee=%s short=0x%04x", ieee_hex, short_address);
     request_state_publish();
     free(ieee_hex);
 }
@@ -503,7 +512,7 @@ static bool aps_indication_handler(esp_zb_apsde_data_ind_t indication)
         frame.has_source_ieee = true;
     }
     if (xQueueSend(s_bridge->rx_queue, &frame, 0) != pdPASS) {
-        ESP_LOGW(TAG, "RX queue full; dropping APS frame");
+        unit_log(PU_LOG_WARNING, "RX queue full; dropping APS frame");
     }
     return false;
 }
@@ -551,6 +560,9 @@ static void rx_task(void *argument)
         char *json = cJSON_PrintUnformatted(root);
         cJSON_Delete(root);
         if (json != NULL) {
+            unit_log(PU_LOG_INFO, "APS rx src=0x%04x ep=%u cluster=0x%04x len=%u",
+                     frame.src_short_addr, frame.src_endpoint, frame.cluster_id,
+                     frame.payload_length);
             pu_client_publish_to_topics(bridge->client, "zigbee_event/pepeunit", json);
             free(json);
         }
@@ -706,6 +718,8 @@ esp_err_t zigbee_bridge_permit_join(zigbee_bridge_t *bridge, uint16_t seconds)
         bridge->permit_join_until_ms = seconds == 0 ? 0 : now_ms + (int64_t)seconds * 1000;
         request_state_publish();
     }
+    unit_log(err == ESP_OK ? PU_LOG_INFO : PU_LOG_ERROR, "Permit join %s: %u s",
+             esp_err_to_name(err), seconds);
     return err;
 }
 
@@ -713,8 +727,8 @@ static void leave_callback(esp_zb_zdp_status_t status, void *user_ctx)
 {
     char *ieee_hex = user_ctx;
     if (s_bridge != NULL) {
-        pu_client_log(s_bridge->client, status == ESP_ZB_ZDP_STATUS_SUCCESS ? PU_LOG_INFO : PU_LOG_WARNING,
-                      "Leave request for %s: %d", ieee_hex == NULL ? "?" : ieee_hex, (int)status);
+        unit_log(status == ESP_ZB_ZDP_STATUS_SUCCESS ? PU_LOG_INFO : PU_LOG_WARNING,
+                 "Leave request for %s: %d", ieee_hex == NULL ? "?" : ieee_hex, (int)status);
     }
     free(ieee_hex);
 }
@@ -798,38 +812,43 @@ static esp_err_t remove_trusted_device(zigbee_bridge_t *bridge, const char *ieee
         esp_zb_lock_release();
     }
 
-    esp_zb_zdo_mgmt_leave_req_param_t request = {0};
-    memcpy(request.device_address, ieee, sizeof(ieee));
-    request.dst_nwk_addr = resolved_short == 0xFFFF ? 0x0000 : resolved_short;
-    request.remove_children = 0;
-    request.rejoin = 0;
-    esp_zb_lock_acquire(portMAX_DELAY);
-    esp_zb_zdo_device_leave_req(&request, leave_callback, resolved_ieee);
-    resolved_ieee = NULL;
-    esp_zb_lock_release();
+    bool on_network = false;
+    if (resolved_short != 0xFFFF && esp_zb_lock_acquire(pdMS_TO_TICKS(200))) {
+        uint8_t probe[8];
+        on_network = esp_zb_ieee_address_by_short(resolved_short, probe) == ESP_OK;
+        esp_zb_lock_release();
+    }
+    if (on_network) {
+        esp_zb_zdo_mgmt_leave_req_param_t request = {0};
+        memcpy(request.device_address, ieee, sizeof(ieee));
+        request.dst_nwk_addr = resolved_short;
+        request.remove_children = 0;
+        request.rejoin = 0;
+        esp_zb_lock_acquire(portMAX_DELAY);
+        esp_zb_zdo_device_leave_req(&request, leave_callback, resolved_ieee);
+        resolved_ieee = NULL;
+        esp_zb_lock_release();
+    } else {
+        unit_log(PU_LOG_INFO, "Removed %s from roster; device is not on this network",
+                 resolved_ieee);
+        free(resolved_ieee);
+    }
     request_state_publish();
     return ESP_OK;
 }
 
-void zigbee_bridge_handle_mqtt(
-    pu_client_t *client, const char *topic_key, const char *topic,
-    const uint8_t *payload, size_t length, void *context)
+static void process_zigbee_command(zigbee_bridge_t *bridge, const uint8_t *payload, size_t length)
 {
-    (void)client;
-    (void)topic;
-    zigbee_bridge_t *bridge = context != NULL ? context : s_bridge;
-    if (bridge == NULL || strcmp(topic_key, "zigbee_command/pepeunit") != 0) {
-        return;
-    }
-
     cJSON *root = cJSON_ParseWithLength((const char *)payload, length);
     cJSON *type = root == NULL ? NULL : cJSON_GetObjectItemCaseSensitive(root, "type");
     if (!cJSON_IsString(type)) {
         cJSON_Delete(root);
+        unit_log(PU_LOG_WARNING, "Rejected zigbee command: missing type");
         publish_event(bridge, "command_rejected",
                       cJSON_CreateString("Missing string field: type"));
         return;
     }
+    unit_log(PU_LOG_INFO, "Zigbee command: %s", type->valuestring);
 
     if (strcmp(type->valuestring, "aps_send") == 0) {
         tx_frame_t frame;
@@ -866,6 +885,9 @@ void zigbee_bridge_handle_mqtt(
                 cJSON_AddNumberToObject(data, "short_address", short_address);
             }
             cJSON_AddStringToObject(data, "status", esp_err_to_name(err));
+            unit_log(err == ESP_OK ? PU_LOG_INFO : PU_LOG_WARNING, "Remove device %s: %s",
+                     ieee_hex != NULL ? ieee_hex : "by short address",
+                     esp_err_to_name(err));
             publish_event(bridge, "remove_device", data);
         }
         free(ieee_hex);
@@ -875,9 +897,50 @@ void zigbee_bridge_handle_mqtt(
     } else {
         cJSON *data = cJSON_CreateObject();
         cJSON_AddStringToObject(data, "command_type", type->valuestring);
+        unit_log(PU_LOG_WARNING, "Rejected unknown zigbee command: %s", type->valuestring);
         publish_event(bridge, "command_rejected", data);
     }
     cJSON_Delete(root);
+}
+
+static void command_task(void *argument)
+{
+    zigbee_bridge_t *bridge = argument;
+    cmd_message_t message;
+    while (xQueueReceive(bridge->cmd_queue, &message, portMAX_DELAY) == pdTRUE) {
+        if (message.payload != NULL) {
+            process_zigbee_command(bridge, message.payload, message.length);
+            free(message.payload);
+        }
+    }
+}
+
+void zigbee_bridge_handle_mqtt(
+    pu_client_t *client, const char *topic_key, const char *topic,
+    const uint8_t *payload, size_t length, void *context)
+{
+    (void)client;
+    (void)topic;
+    zigbee_bridge_t *bridge = context != NULL ? context : s_bridge;
+    if (bridge == NULL || bridge->cmd_queue == NULL ||
+        strcmp(topic_key, "zigbee_command/pepeunit") != 0 || payload == NULL) {
+        return;
+    }
+
+    cmd_message_t message = {
+        .payload = malloc(length + 1),
+        .length = length,
+    };
+    if (message.payload == NULL) {
+        unit_log(PU_LOG_WARNING, "Rejected zigbee command: no memory");
+        return;
+    }
+    memcpy(message.payload, payload, length);
+    message.payload[length] = '\0';
+    if (xQueueSend(bridge->cmd_queue, &message, 0) != pdTRUE) {
+        free(message.payload);
+        unit_log(PU_LOG_WARNING, "Rejected zigbee command: command queue full");
+    }
 }
 
 static cJSON *unwrap_remote_state(cJSON *remote)
@@ -963,6 +1026,7 @@ static void registry_sync_task(void *argument)
     size_t remote_length = 0;
     if (pu_client_get_state_storage(bridge->client, &remote_state, &remote_length) == ESP_OK &&
         remote_state != NULL && remote_length > 0) {
+        unit_log(PU_LOG_INFO, "Restoring trusted devices from Pepeunit storage");
         cJSON *remote = unwrap_remote_state(cJSON_ParseWithLength(remote_state, remote_length));
         merge_remote_devices(bridge, remote);
         cJSON_Delete(remote);
@@ -990,21 +1054,22 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
 
     switch (signal_type) {
     case ESP_ZB_ZDO_SIGNAL_SKIP_STARTUP:
-        ESP_LOGI(TAG, "Zigbee stack initialized");
+        unit_log(PU_LOG_INFO, "Zigbee stack initialized");
         esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_INITIALIZATION);
         break;
     case ESP_ZB_BDB_SIGNAL_DEVICE_FIRST_START:
     case ESP_ZB_BDB_SIGNAL_DEVICE_REBOOT:
         if (status == ESP_OK && esp_zb_bdb_is_factory_new()) {
-            ESP_LOGI(TAG, "Forming Zigbee network");
+            unit_log(PU_LOG_INFO, "Forming new Zigbee network");
             esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_FORMATION);
         } else if (status == ESP_OK) {
+            unit_log(PU_LOG_INFO, "Zigbee network restored");
             request_state_publish();
         }
         break;
     case ESP_ZB_BDB_SIGNAL_FORMATION:
         if (status == ESP_OK) {
-            ESP_LOGI(TAG, "Network formed; opening for joins");
+            unit_log(PU_LOG_INFO, "Zigbee network formed, opening for joins");
             esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
         } else {
             esp_zb_scheduler_alarm(start_commissioning, ESP_ZB_BDB_MODE_NETWORK_FORMATION, 1000);
@@ -1041,12 +1106,57 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
             registry_commit_locked(s_bridge);
         }
         xSemaphoreGive(s_bridge->registry_lock);
+        unit_log(PU_LOG_INFO, "Device %s short=0x%04x %s",
+                 ieee_hex == NULL ? "?" : ieee_hex, params->short_addr,
+                 params->rejoin ? "rejoining" : "left");
         free(ieee_hex);
         request_state_publish();
         break;
     }
+    case ESP_ZB_NLME_STATUS_INDICATION: {
+        esp_zb_zdo_signal_nwk_status_indication_params_t *params =
+            esp_zb_app_signal_get_params(signal_type_ptr);
+        const char *name = "other";
+        switch (params->status) {
+        case 0x00:
+            name = "no_route";
+            break;
+        case 0x01:
+            name = "tree_link_failure";
+            break;
+        case 0x02:
+            name = "link_failure";
+            break;
+        case 0x07:
+            name = "target_unavailable";
+            break;
+        case 0x08:
+            name = "target_unallocated";
+            break;
+        case 0x09:
+            name = "parent_link_failure";
+            break;
+        case 0x0b:
+            name = "source_route_failure";
+            break;
+        case 0x11:
+            name = "bad_frame_counter";
+            break;
+        case 0x12:
+            name = "bad_key_sequence";
+            break;
+        case 0x13:
+            name = "unknown_command";
+            break;
+        default:
+            break;
+        }
+        unit_log(PU_LOG_INFO, "NLME nwk_status=0x%02x (%s) addr=0x%04x cmd=%u",
+                 params->status, name, params->network_addr, params->unknown_command_id);
+        break;
+    }
     default:
-        ESP_LOGD(TAG, "Zigbee signal %s status=%s",
+        unit_log(PU_LOG_DEBUG, "Zigbee signal %s status=%s",
                  esp_zb_zdo_signal_to_string(signal_type), esp_err_to_name(status));
         break;
     }
@@ -1142,13 +1252,18 @@ esp_err_t zigbee_bridge_create(pu_client_t *client, zigbee_bridge_t **output)
     }
     bridge->tx_queue = xQueueCreate(bridge->settings.tx_queue_size, sizeof(tx_frame_t));
     bridge->rx_queue = xQueueCreate(bridge->settings.rx_queue_size, sizeof(rx_frame_t));
+    bridge->cmd_queue = xQueueCreate(COMMAND_QUEUE_SIZE, sizeof(cmd_message_t));
     bridge->registry_lock = xSemaphoreCreateMutex();
-    if (bridge->tx_queue == NULL || bridge->rx_queue == NULL || bridge->registry_lock == NULL) {
+    if (bridge->tx_queue == NULL || bridge->rx_queue == NULL ||
+        bridge->cmd_queue == NULL || bridge->registry_lock == NULL) {
         if (bridge->tx_queue != NULL) {
             vQueueDelete(bridge->tx_queue);
         }
         if (bridge->rx_queue != NULL) {
             vQueueDelete(bridge->rx_queue);
+        }
+        if (bridge->cmd_queue != NULL) {
+            vQueueDelete(bridge->cmd_queue);
         }
         if (bridge->registry_lock != NULL) {
             vSemaphoreDelete(bridge->registry_lock);
@@ -1170,6 +1285,7 @@ esp_err_t zigbee_bridge_start(zigbee_bridge_t *bridge)
     if (xTaskCreate(zigbee_task, "zigbee", 8192, bridge, 5, NULL) != pdPASS ||
         xTaskCreate(tx_task, "zigbee_tx", 4096, bridge, 5, NULL) != pdPASS ||
         xTaskCreate(rx_task, "zigbee_rx", 6144, bridge, 5, NULL) != pdPASS ||
+        xTaskCreate(command_task, "zigbee_cmd", 6144, bridge, 5, NULL) != pdPASS ||
         xTaskCreate(registry_sync_task, "registry_sync", 8192, bridge, 3, &s_sync_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }

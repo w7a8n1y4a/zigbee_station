@@ -7,6 +7,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "unit_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -17,7 +18,7 @@ esp_err_t pu_config_store_init(void)
 {
     esp_err_t err = nvs_flash_init_partition(PU_CONFIG_PARTITION);
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGW(TAG, "Erasing incompatible %s partition", PU_CONFIG_PARTITION);
+        unit_log(PU_LOG_WARNING, "Erasing incompatible %s partition", PU_CONFIG_PARTITION);
         ESP_RETURN_ON_ERROR(nvs_flash_erase_partition(PU_CONFIG_PARTITION), TAG, "erase config partition");
         err = nvs_flash_init_partition(PU_CONFIG_PARTITION);
     }
