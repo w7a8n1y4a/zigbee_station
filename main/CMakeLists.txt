@@ -17,6 +17,7 @@ idf_component_register(
         espressif__esp-zboss-lib
         espressif__esp-zigbee-lib
         json
+        lwip
         nvs_flash
         pepeunit_esp_idf_client
 )

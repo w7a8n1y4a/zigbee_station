@@ -21,6 +21,7 @@ ZIGBEE_RX_QUEUE_SIZE = "Размер очереди Zigbee → MQTT"
 ZIGBEE_REGISTRY_SYNC_INTERVAL = "Интервал резервного копирования registry в Pepeunit, секунды"
 ZIGBEE_DEFAULT_TX_RADIUS = "Максимальное число Zigbee hops, 0 выбирает значение стека"
 ZIGBEE_DEFAULT_TX_ACK = "Запрашивать APS ACK по умолчанию"
+ZIGBEE_TIMEZONE_OFFSET = "Смещение локального времени от UTC в секундах для ответов Time cluster, например 10800 для UTC+3"
 
 [topic_assignment]
 "zigbee_command/pepeunit" = "Команды permit_join, remove_device, get_state и aps_send"
@@ -37,6 +38,7 @@ steps = [
     "После MQTT восстановить состав сети из Pepeunit storage и опубликовать zigbee_state/pepeunit",
     "Подписаться на системные и Zigbee input topics",
     "Передавать APS/ZCL команды из MQTT в Zigbee сеть",
+    "Отвечать на ZCL Time Read Attributes с координатора и не публиковать эти кадры в MQTT",
     "Публиковать сырые APS кадры в zigbee_event/pepeunit с IEEE отправителя",
     "Хранить доверенный состав сети в Pepeunit storage и публиковать его в zigbee_state/pepeunit",
     "Обновлять compiled firmware через inactive OTA slot и bootloader rollback"

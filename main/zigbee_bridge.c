@@ -4,9 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/time.h>
+#include <time.h>
 
 #include "cJSON.h"
 #include "esp_check.h"
+#include "esp_netif_sntp.h"
 #include "esp_timer.h"
 #include "unit_log.h"
 #include "aps/esp_zigbee_aps.h"
@@ -26,6 +29,33 @@
 #define REGISTRY_MAX_BYTES (24U * 1024U)
 #define ZIGBEE_MAX_ASDU 255
 #define COMMAND_QUEUE_SIZE 8
+#define ZCL_CLUSTER_ID_TIME 0x000A
+#define ZCL_CMD_READ_ATTRIBUTES 0x00
+#define ZCL_CMD_READ_ATTRIBUTES_RSP 0x01
+#define ZCL_FC_TYPE_MASK 0x03
+#define ZCL_FC_TYPE_PROFILE 0x00
+#define ZCL_FC_MANUFACTURER 0x04
+#define ZCL_FC_SERVER_TO_CLIENT 0x08
+#define ZCL_FC_DISABLE_DEFAULT_RSP 0x10
+#define ZCL_STATUS_SUCCESS 0x00
+#define ZCL_STATUS_UNSUPPORTED_ATTRIBUTE 0x86
+#define ZCL_DATA_TYPE_8BITMAP 0x18
+#define ZCL_DATA_TYPE_UINT32 0x23
+#define ZCL_DATA_TYPE_INT32 0x29
+#define ZCL_DATA_TYPE_UTC_TIME 0xE2
+#define ZCL_ATTR_TIME_TIME 0x0000
+#define ZCL_ATTR_TIME_STATUS 0x0001
+#define ZCL_ATTR_TIME_ZONE 0x0002
+#define ZCL_ATTR_TIME_DST_START 0x0003
+#define ZCL_ATTR_TIME_DST_END 0x0004
+#define ZCL_ATTR_TIME_DST_SHIFT 0x0005
+#define ZCL_ATTR_TIME_STANDARD 0x0006
+#define ZCL_ATTR_TIME_LOCAL 0x0007
+#define ZCL_ATTR_TIME_LAST_SET 0x0008
+#define ZCL_ATTR_TIME_VALID_UNTIL 0x0009
+#define ZCL_TIME_INVALID 0xFFFFFFFFu
+#define UNIX_TO_ZIGBEE_EPOCH 946684800L
+#define MIN_SYNCED_UNIX 1577836800L
 
 static zigbee_bridge_t *s_bridge;
 static TaskHandle_t s_sync_task;
@@ -67,6 +97,7 @@ typedef struct {
     uint32_t registry_sync_interval_seconds;
     uint8_t default_radius;
     bool default_ack;
+    int32_t timezone_offset_seconds;
 } zigbee_settings_t;
 
 typedef struct {
@@ -491,10 +522,183 @@ static void start_device_interview(zigbee_bridge_t *bridge, uint16_t short_addre
     esp_zb_zdo_active_ep_req(&request, active_endpoint_callback, context);
 }
 
+static bool wall_clock_is_synced(void)
+{
+    return time(NULL) >= (time_t)MIN_SYNCED_UNIX;
+}
+
+static uint32_t zigbee_utc_time(void)
+{
+    time_t now = time(NULL);
+    if (now < (time_t)UNIX_TO_ZIGBEE_EPOCH) {
+        return ZCL_TIME_INVALID;
+    }
+    return (uint32_t)((int64_t)now - UNIX_TO_ZIGBEE_EPOCH);
+}
+
+static uint32_t zigbee_shifted_time(int32_t offset_seconds)
+{
+    uint32_t utc = zigbee_utc_time();
+    if (utc == ZCL_TIME_INVALID) {
+        return ZCL_TIME_INVALID;
+    }
+    int64_t shifted = (int64_t)utc + offset_seconds;
+    if (shifted < 0 || shifted > (int64_t)(ZCL_TIME_INVALID - 1U)) {
+        return ZCL_TIME_INVALID;
+    }
+    return (uint32_t)shifted;
+}
+
+static uint8_t zigbee_time_status(const zigbee_settings_t *settings)
+{
+    uint8_t status = 0x01;
+    if (wall_clock_is_synced()) {
+        status |= 0x02;
+    }
+    if (settings != NULL && settings->timezone_offset_seconds != 0) {
+        status |= 0x04;
+    }
+    return status;
+}
+
+static bool put_u8(uint8_t *buffer, size_t capacity, size_t *offset, uint8_t value)
+{
+    if (*offset >= capacity) {
+        return false;
+    }
+    buffer[(*offset)++] = value;
+    return true;
+}
+
+static bool put_le16(uint8_t *buffer, size_t capacity, size_t *offset, uint16_t value)
+{
+    return put_u8(buffer, capacity, offset, (uint8_t)(value & 0xff)) &&
+           put_u8(buffer, capacity, offset, (uint8_t)(value >> 8));
+}
+
+static bool put_le32(uint8_t *buffer, size_t capacity, size_t *offset, uint32_t value)
+{
+    return put_le16(buffer, capacity, offset, (uint16_t)(value & 0xffff)) &&
+           put_le16(buffer, capacity, offset, (uint16_t)(value >> 16));
+}
+
+static bool append_time_attribute(const zigbee_settings_t *settings, uint16_t attribute_id,
+                                  uint8_t *buffer, size_t capacity, size_t *offset)
+{
+    if (!put_le16(buffer, capacity, offset, attribute_id)) {
+        return false;
+    }
+
+    uint32_t utc = zigbee_utc_time();
+    int32_t zone = settings != NULL ? settings->timezone_offset_seconds : 0;
+    uint32_t local = zigbee_shifted_time(zone);
+
+    switch (attribute_id) {
+    case ZCL_ATTR_TIME_TIME:
+    case ZCL_ATTR_TIME_LAST_SET:
+        return put_u8(buffer, capacity, offset, ZCL_STATUS_SUCCESS) &&
+               put_u8(buffer, capacity, offset, ZCL_DATA_TYPE_UTC_TIME) &&
+               put_le32(buffer, capacity, offset, utc);
+    case ZCL_ATTR_TIME_STATUS:
+        return put_u8(buffer, capacity, offset, ZCL_STATUS_SUCCESS) &&
+               put_u8(buffer, capacity, offset, ZCL_DATA_TYPE_8BITMAP) &&
+               put_u8(buffer, capacity, offset, zigbee_time_status(settings));
+    case ZCL_ATTR_TIME_ZONE:
+        return put_u8(buffer, capacity, offset, ZCL_STATUS_SUCCESS) &&
+               put_u8(buffer, capacity, offset, ZCL_DATA_TYPE_INT32) &&
+               put_le32(buffer, capacity, offset, (uint32_t)zone);
+    case ZCL_ATTR_TIME_DST_START:
+    case ZCL_ATTR_TIME_DST_END:
+        return put_u8(buffer, capacity, offset, ZCL_STATUS_SUCCESS) &&
+               put_u8(buffer, capacity, offset, ZCL_DATA_TYPE_UINT32) &&
+               put_le32(buffer, capacity, offset, 0);
+    case ZCL_ATTR_TIME_DST_SHIFT:
+        return put_u8(buffer, capacity, offset, ZCL_STATUS_SUCCESS) &&
+               put_u8(buffer, capacity, offset, ZCL_DATA_TYPE_INT32) &&
+               put_le32(buffer, capacity, offset, 0);
+    case ZCL_ATTR_TIME_STANDARD:
+    case ZCL_ATTR_TIME_LOCAL:
+        return put_u8(buffer, capacity, offset, ZCL_STATUS_SUCCESS) &&
+               put_u8(buffer, capacity, offset, ZCL_DATA_TYPE_UTC_TIME) &&
+               put_le32(buffer, capacity, offset, local);
+    case ZCL_ATTR_TIME_VALID_UNTIL:
+        return put_u8(buffer, capacity, offset, ZCL_STATUS_SUCCESS) &&
+               put_u8(buffer, capacity, offset, ZCL_DATA_TYPE_UTC_TIME) &&
+               put_le32(buffer, capacity, offset, ZCL_TIME_INVALID);
+    default:
+        return put_u8(buffer, capacity, offset, ZCL_STATUS_UNSUPPORTED_ATTRIBUTE);
+    }
+}
+
+static bool try_answer_time_read(zigbee_bridge_t *bridge, const esp_zb_apsde_data_ind_t *indication)
+{
+    if (bridge == NULL || indication == NULL || indication->asdu == NULL) {
+        return false;
+    }
+    if (indication->cluster_id != ZCL_CLUSTER_ID_TIME || indication->asdu_length < 3) {
+        return false;
+    }
+
+    const uint8_t *asdu = indication->asdu;
+    uint8_t frame_control = asdu[0];
+    if ((frame_control & ZCL_FC_TYPE_MASK) != ZCL_FC_TYPE_PROFILE ||
+        (frame_control & ZCL_FC_MANUFACTURER) != 0 ||
+        (frame_control & ZCL_FC_SERVER_TO_CLIENT) != 0) {
+        return false;
+    }
+    uint8_t sequence = asdu[1];
+    if (asdu[2] != ZCL_CMD_READ_ATTRIBUTES) {
+        return false;
+    }
+    if (((indication->asdu_length - 3) & 1U) != 0) {
+        return false;
+    }
+
+    tx_frame_t frame = {0};
+    frame.dst_addr_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    frame.dst_addr.addr_short = indication->src_short_addr;
+    frame.dst_endpoint = indication->src_endpoint;
+    frame.profile_id = indication->profile_id != 0 ? indication->profile_id : HA_PROFILE_ID;
+    frame.cluster_id = ZCL_CLUSTER_ID_TIME;
+    frame.src_endpoint = indication->dst_endpoint != 0 ? indication->dst_endpoint : GATEWAY_ENDPOINT;
+    frame.radius = bridge->settings.default_radius;
+    frame.tx_options = bridge->settings.default_ack ? ESP_ZB_APSDE_TX_OPT_ACK_TX : 0;
+
+    size_t offset = 0;
+    if (!put_u8(frame.payload, sizeof(frame.payload), &offset,
+                ZCL_FC_SERVER_TO_CLIENT | ZCL_FC_DISABLE_DEFAULT_RSP) ||
+        !put_u8(frame.payload, sizeof(frame.payload), &offset, sequence) ||
+        !put_u8(frame.payload, sizeof(frame.payload), &offset, ZCL_CMD_READ_ATTRIBUTES_RSP)) {
+        return false;
+    }
+
+    size_t attribute_count = (indication->asdu_length - 3) / 2;
+    for (size_t index = 0; index < attribute_count; ++index) {
+        uint16_t attribute_id = (uint16_t)asdu[3 + index * 2] |
+                                ((uint16_t)asdu[4 + index * 2] << 8);
+        if (!append_time_attribute(&bridge->settings, attribute_id, frame.payload,
+                                   sizeof(frame.payload), &offset)) {
+            return false;
+        }
+    }
+    frame.payload_length = (uint16_t)offset;
+    if (xQueueSend(bridge->tx_queue, &frame, 0) != pdTRUE) {
+        unit_log(PU_LOG_WARNING, "Time reply dropped: tx queue full");
+        return false;
+    }
+    unit_log(PU_LOG_DEBUG, "Time read answered src=0x%04x seq=%u attrs=%u synced=%d",
+             indication->src_short_addr, sequence, (unsigned)attribute_count,
+             wall_clock_is_synced() ? 1 : 0);
+    return true;
+}
+
 static bool aps_indication_handler(esp_zb_apsde_data_ind_t indication)
 {
     if (s_bridge == NULL || indication.asdu == NULL || indication.asdu_length > ZIGBEE_MAX_ASDU) {
         return false;
+    }
+    if (try_answer_time_read(s_bridge, &indication)) {
+        return true;
     }
     rx_frame_t frame = {
         .status = indication.status,
@@ -1187,6 +1391,8 @@ static void zigbee_task(void *argument)
     esp_zb_cluster_list_add_basic_cluster(clusters, basic, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     esp_zb_cluster_list_add_identify_cluster(
         clusters, esp_zb_identify_cluster_create(NULL), ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    esp_zb_cluster_list_add_time_cluster(
+        clusters, esp_zb_time_cluster_create(NULL), ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     esp_zb_ep_list_add_gateway_ep(endpoints, clusters, endpoint);
     ESP_ERROR_CHECK(esp_zb_device_register(endpoints));
     esp_zb_aps_data_indication_handler_register(aps_indication_handler);
@@ -1210,6 +1416,7 @@ static esp_err_t load_zigbee_settings(pu_client_t *client, zigbee_settings_t *se
     int64_t rx_queue_size = env_int_or(client, "ZIGBEE_RX_QUEUE_SIZE", 32);
     int64_t registry_interval = env_int_or(client, "ZIGBEE_REGISTRY_SYNC_INTERVAL", 900);
     int64_t default_radius = env_int_or(client, "ZIGBEE_DEFAULT_TX_RADIUS", 0);
+    int64_t timezone_offset = env_int_or(client, "ZIGBEE_TIMEZONE_OFFSET", 0);
     bool default_ack = true;
     if (pu_client_env_get_bool(client, "ZIGBEE_DEFAULT_TX_ACK", &default_ack) != ESP_OK) {
         default_ack = true;
@@ -1219,7 +1426,8 @@ static esp_err_t load_zigbee_settings(pu_client_t *client, zigbee_settings_t *se
         tx_queue_size < 1 || tx_queue_size > UINT16_MAX ||
         rx_queue_size < 1 || rx_queue_size > UINT16_MAX ||
         registry_interval < 1 || registry_interval > UINT32_MAX / 1000U ||
-        default_radius < 0 || default_radius > UINT8_MAX) {
+        default_radius < 0 || default_radius > UINT8_MAX ||
+        timezone_offset < -12 * 3600 || timezone_offset > 14 * 3600) {
         return ESP_ERR_INVALID_ARG;
     }
     *settings = (zigbee_settings_t) {
@@ -1231,6 +1439,7 @@ static esp_err_t load_zigbee_settings(pu_client_t *client, zigbee_settings_t *se
         .registry_sync_interval_seconds = (uint32_t)registry_interval,
         .default_radius = (uint8_t)default_radius,
         .default_ack = default_ack,
+        .timezone_offset_seconds = (int32_t)timezone_offset,
     };
     return ESP_OK;
 }
@@ -1277,11 +1486,34 @@ esp_err_t zigbee_bridge_create(pu_client_t *client, zigbee_bridge_t **output)
     return ESP_OK;
 }
 
+static void wall_clock_synced(struct timeval *tv)
+{
+    (void)tv;
+    unit_log(PU_LOG_INFO, "Wall clock synchronized for Zigbee Time replies");
+}
+
+static void start_wall_clock_sync(void)
+{
+    static bool started = false;
+    if (started) {
+        return;
+    }
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    config.sync_cb = wall_clock_synced;
+    if (esp_netif_sntp_init(&config) == ESP_OK) {
+        started = true;
+        unit_log(PU_LOG_INFO, "SNTP started for Zigbee Time cluster");
+    } else {
+        unit_log(PU_LOG_WARNING, "SNTP init failed; Time replies will stay unsynced");
+    }
+}
+
 esp_err_t zigbee_bridge_start(zigbee_bridge_t *bridge)
 {
     if (bridge == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    start_wall_clock_sync();
     if (xTaskCreate(zigbee_task, "zigbee", 8192, bridge, 5, NULL) != pdPASS ||
         xTaskCreate(tx_task, "zigbee_tx", 4096, bridge, 5, NULL) != pdPASS ||
         xTaskCreate(rx_task, "zigbee_rx", 6144, bridge, 5, NULL) != pdPASS ||

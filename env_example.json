@@ -7,6 +7,7 @@
     "ZIGBEE_REGISTRY_SYNC_INTERVAL": 900,
     "ZIGBEE_DEFAULT_TX_RADIUS": 0,
     "ZIGBEE_DEFAULT_TX_ACK": true,
+    "ZIGBEE_TIMEZONE_OFFSET": 0,
     "PUC_WIFI_SSID": "ssid",
     "PUC_WIFI_PASS": "password",
     "PU_DOMAIN": "unit.example.com",
