@@ -14,9 +14,11 @@
 #include "unit_log.h"
 #include "aps/esp_zigbee_aps.h"
 #include "esp_zigbee_core.h"
+#include "esp_zigbee_secur.h"
 #include "nwk/esp_zigbee_nwk.h"
 #include "zdo/esp_zigbee_zdo_command.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -29,6 +31,9 @@
 #define REGISTRY_MAX_BYTES (24U * 1024U)
 #define ZIGBEE_MAX_ASDU 255
 #define COMMAND_QUEUE_SIZE 8
+#define NETWORK_KEY_BYTES 16
+#define ENCRYPT_KEY_MAX_CHARS 128
+#define ZB_BOOT_STORAGE_READY BIT0
 #define ZCL_CLUSTER_ID_TIME 0x000A
 #define ZCL_CMD_READ_ATTRIBUTES 0x00
 #define ZCL_CMD_READ_ATTRIBUTES_RSP 0x01
@@ -101,6 +106,15 @@ typedef struct {
 } zigbee_settings_t;
 
 typedef struct {
+    bool valid;
+    uint8_t channel;
+    uint16_t pan_id;
+    uint8_t ext_pan[8];
+    uint8_t coordinator_ieee[8];
+    uint8_t network_key[NETWORK_KEY_BYTES];
+} zigbee_network_identity_t;
+
+typedef struct {
     uint8_t *payload;
     size_t length;
 } cmd_message_t;
@@ -112,7 +126,10 @@ struct zigbee_bridge {
     QueueHandle_t rx_queue;
     QueueHandle_t cmd_queue;
     SemaphoreHandle_t registry_lock;
+    EventGroupHandle_t boot_events;
     cJSON *registry;
+    zigbee_network_identity_t restore;
+    cJSON *pending_leaves;
     int64_t permit_join_until_ms;
 };
 
@@ -169,6 +186,146 @@ static esp_err_t hex_decode(const char *hex, uint8_t *data, size_t capacity, siz
     }
     *length = hex_length / 2;
     return ESP_OK;
+}
+
+static void wipe_bytes(void *data, size_t length)
+{
+    volatile uint8_t *bytes = data;
+    while (length-- > 0) {
+        *bytes++ = 0;
+    }
+}
+
+static bool json_hex_addr(const cJSON *object, const char *key, uint8_t address[8])
+{
+    cJSON *value = cJSON_GetObjectItemCaseSensitive(object, key);
+    size_t length = 0;
+    return cJSON_IsString(value) &&
+           hex_decode(value->valuestring, address, 8, &length) == ESP_OK && length == 8;
+}
+
+static esp_err_t read_encrypt_key(pu_client_t *client, char *value, size_t capacity)
+{
+    return pu_client_env_get_string(client, "PU_ENCRYPT_KEY", value, capacity);
+}
+
+static esp_err_t wrap_network_key(pu_client_t *client, const uint8_t key[NETWORK_KEY_BYTES], char **wire)
+{
+    char encrypt_key[ENCRYPT_KEY_MAX_CHARS] = {0};
+    esp_err_t err = read_encrypt_key(client, encrypt_key, sizeof(encrypt_key));
+    if (err == ESP_OK) {
+        err = pu_crypto_aes_gcm_encode(encrypt_key, key, NETWORK_KEY_BYTES, wire);
+    }
+    wipe_bytes(encrypt_key, sizeof(encrypt_key));
+    return err;
+}
+
+static esp_err_t unwrap_network_key(pu_client_t *client, const char *wire, uint8_t key[NETWORK_KEY_BYTES])
+{
+    char encrypt_key[ENCRYPT_KEY_MAX_CHARS] = {0};
+    uint8_t *plain = NULL;
+    size_t length = 0;
+    esp_err_t err = read_encrypt_key(client, encrypt_key, sizeof(encrypt_key));
+    if (err == ESP_OK) {
+        err = pu_crypto_aes_gcm_decode(encrypt_key, wire, &plain, &length);
+    }
+    wipe_bytes(encrypt_key, sizeof(encrypt_key));
+    if (err == ESP_OK && (plain == NULL || length != NETWORK_KEY_BYTES)) {
+        err = ESP_ERR_INVALID_SIZE;
+    }
+    if (err == ESP_OK) {
+        memcpy(key, plain, NETWORK_KEY_BYTES);
+    }
+    if (plain != NULL) {
+        wipe_bytes(plain, length);
+        free(plain);
+    }
+    return err;
+}
+
+static bool parse_network_identity(
+    pu_client_t *client, const cJSON *remote, zigbee_network_identity_t *identity)
+{
+    memset(identity, 0, sizeof(*identity));
+    cJSON *network = cJSON_IsObject(remote)
+                         ? cJSON_GetObjectItemCaseSensitive(remote, "network")
+                         : NULL;
+    cJSON *pan = cJSON_GetObjectItemCaseSensitive(network, "pan_id");
+    cJSON *channel = cJSON_GetObjectItemCaseSensitive(network, "channel");
+    cJSON *key_json = cJSON_GetObjectItemCaseSensitive(network, "network_key");
+    if (!cJSON_IsObject(network) || !cJSON_IsNumber(pan) || pan->valuedouble <= 0 ||
+        pan->valuedouble > 0xFFFF || !cJSON_IsNumber(channel) || channel->valueint < 11 ||
+        channel->valueint > 26 || !cJSON_IsString(key_json) ||
+        !json_hex_addr(network, "extended_pan_id", identity->ext_pan) ||
+        !json_hex_addr(network, "coordinator_ieee", identity->coordinator_ieee)) {
+        return false;
+    }
+    size_t key_length = 0;
+    if (strlen(key_json->valuestring) == NETWORK_KEY_BYTES * 2 &&
+        hex_decode(key_json->valuestring, identity->network_key, NETWORK_KEY_BYTES, &key_length) ==
+            ESP_OK &&
+        key_length == NETWORK_KEY_BYTES) {
+        identity->valid = true;
+    } else if (unwrap_network_key(client, key_json->valuestring, identity->network_key) == ESP_OK) {
+        identity->valid = true;
+    }
+    if (!identity->valid) {
+        wipe_bytes(identity, sizeof(*identity));
+        return false;
+    }
+    identity->pan_id = (uint16_t)pan->valuedouble;
+    identity->channel = (uint8_t)channel->valueint;
+    return true;
+}
+
+static void apply_network_identity(const zigbee_network_identity_t *identity)
+{
+    uint8_t key[NETWORK_KEY_BYTES];
+    uint8_t ieee[8];
+    uint8_t ext_pan[8];
+    memcpy(key, identity->network_key, sizeof(key));
+    memcpy(ieee, identity->coordinator_ieee, sizeof(ieee));
+    memcpy(ext_pan, identity->ext_pan, sizeof(ext_pan));
+    ESP_ERROR_CHECK(esp_zb_set_long_address(ieee));
+    esp_zb_set_extended_pan_id(ext_pan);
+    esp_zb_nwk_set_extended_pan_id(ext_pan);
+    esp_zb_set_pan_id(identity->pan_id);
+    ESP_ERROR_CHECK(esp_zb_secur_network_key_set(key));
+    wipe_bytes(key, sizeof(key));
+}
+
+static bool capture_local_identity(zigbee_network_identity_t *identity)
+{
+    memset(identity, 0, sizeof(*identity));
+    identity->pan_id = esp_zb_get_pan_id();
+    identity->channel = esp_zb_get_current_channel();
+    esp_zb_get_extended_pan_id(identity->ext_pan);
+    esp_zb_get_long_address(identity->coordinator_ieee);
+    if (identity->pan_id == 0 ||
+        esp_zb_secur_primary_network_key_get(identity->network_key) != ESP_OK) {
+        wipe_bytes(identity, sizeof(*identity));
+        return false;
+    }
+    identity->valid = true;
+    return true;
+}
+
+static bool identities_match(const zigbee_network_identity_t *left,
+                             const zigbee_network_identity_t *right)
+{
+    if (left == NULL || right == NULL || !left->valid || !right->valid) {
+        return false;
+    }
+    if (left->pan_id != right->pan_id) {
+        return false;
+    }
+    if (left->channel != 0 && right->channel != 0 && left->channel != right->channel) {
+        return false;
+    }
+    return memcmp(left->ext_pan, right->ext_pan, sizeof(left->ext_pan)) == 0 &&
+           memcmp(left->coordinator_ieee, right->coordinator_ieee,
+                  sizeof(left->coordinator_ieee)) == 0 &&
+           memcmp(left->network_key, right->network_key, sizeof(left->network_key)) == 0;
 }
 
 static esp_err_t registry_save(zigbee_bridge_t *bridge)
@@ -292,8 +449,11 @@ static void set_json_number(cJSON *object, const char *key, double value)
     cJSON_AddNumberToObject(object, key, value);
 }
 
-static cJSON *build_network_object(zigbee_bridge_t *bridge)
+static cJSON *build_network_object(zigbee_bridge_t *bridge, bool *formed)
 {
+    if (formed != NULL) {
+        *formed = false;
+    }
     cJSON *network = cJSON_CreateObject();
     if (network == NULL) {
         return NULL;
@@ -312,13 +472,16 @@ static cJSON *build_network_object(zigbee_bridge_t *bridge)
     uint16_t coordinator_short = 0;
     uint8_t ext_pan[8] = {0};
     uint8_t coordinator_ieee[8] = {0};
+    uint8_t network_key[NETWORK_KEY_BYTES] = {0};
     bool have_radio = false;
+    bool have_key = false;
     if (esp_zb_lock_acquire(pdMS_TO_TICKS(100))) {
         channel = esp_zb_get_current_channel();
         pan_id = esp_zb_get_pan_id();
         coordinator_short = esp_zb_get_short_address();
         esp_zb_get_extended_pan_id(ext_pan);
         esp_zb_get_long_address(coordinator_ieee);
+        have_key = esp_zb_secur_primary_network_key_get(network_key) == ESP_OK;
         have_radio = true;
         esp_zb_lock_release();
     }
@@ -339,6 +502,24 @@ static cJSON *build_network_object(zigbee_bridge_t *bridge)
         free(ext_hex);
         free(ieee_hex);
     }
+    if (have_key && pan_id != 0) {
+        char *wire = NULL;
+        if (wrap_network_key(bridge->client, network_key, &wire) == ESP_OK && wire != NULL) {
+            cJSON_AddStringToObject(network, "network_key", wire);
+            free(wire);
+        } else {
+            char *hex = hex_encode(network_key, sizeof(network_key));
+            if (hex != NULL) {
+                cJSON_AddStringToObject(network, "network_key", hex);
+                unit_log(PU_LOG_WARNING, "Stored Zigbee network key without PU_ENCRYPT_KEY wrapping");
+            }
+            free(hex);
+        }
+        if (formed != NULL) {
+            *formed = cJSON_GetObjectItemCaseSensitive(network, "network_key") != NULL;
+        }
+    }
+    wipe_bytes(network_key, sizeof(network_key));
     return network;
 }
 
@@ -377,20 +558,37 @@ static void persist_and_publish_state(zigbee_bridge_t *bridge)
     cJSON_AddStringToObject(state, "type", "network_state");
     cJSON_AddNumberToObject(state, "version", 2);
     cJSON_AddNumberToObject(state, "updated_ms", (double)(esp_timer_get_time() / 1000));
-    cJSON *network = build_network_object(bridge);
+    bool formed = false;
+    cJSON *network = build_network_object(bridge, &formed);
     if (network != NULL) {
         cJSON_AddItemToObject(state, "network", network);
     }
     cJSON_AddItemToObject(state, "devices", devices);
     int device_count = cJSON_GetArraySize(devices);
+    cJSON *mqtt_state = cJSON_Duplicate(state, true);
+    if (mqtt_state != NULL) {
+        cJSON *mqtt_network = cJSON_GetObjectItemCaseSensitive(mqtt_state, "network");
+        if (cJSON_IsObject(mqtt_network)) {
+            cJSON_DeleteItemFromObjectCaseSensitive(mqtt_network, "network_key");
+        }
+        char *mqtt_json = cJSON_PrintUnformatted(mqtt_state);
+        cJSON_Delete(mqtt_state);
+        if (mqtt_json != NULL) {
+            pu_client_publish_to_topics(bridge->client, "zigbee_state/pepeunit", mqtt_json);
+            free(mqtt_json);
+        }
+    }
     char *json = cJSON_PrintUnformatted(state);
     cJSON_Delete(state);
     if (json == NULL) {
         return;
     }
-    pu_client_publish_to_topics(bridge->client, "zigbee_state/pepeunit", json);
-    pu_client_set_state_storage(bridge->client, json);
-    unit_log(PU_LOG_INFO, "Network state published: %d trusted device(s)", device_count);
+    if (formed) {
+        pu_client_set_state_storage(bridge->client, json);
+        unit_log(PU_LOG_INFO, "Network state stored: %d trusted device(s)", device_count);
+    } else {
+        unit_log(PU_LOG_DEBUG, "Skip Pepeunit storage write until Zigbee network is formed");
+    }
     free(json);
 }
 
@@ -1041,6 +1239,30 @@ static esp_err_t remove_trusted_device(zigbee_bridge_t *bridge, const char *ieee
     return ESP_OK;
 }
 
+static void process_pending_leaves(zigbee_bridge_t *bridge)
+{
+    if (bridge == NULL) {
+        return;
+    }
+    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
+    cJSON *leaves = bridge->pending_leaves;
+    bridge->pending_leaves = cJSON_CreateArray();
+    xSemaphoreGive(bridge->registry_lock);
+    if (!cJSON_IsArray(leaves)) {
+        cJSON_Delete(leaves);
+        return;
+    }
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, leaves) {
+        if (cJSON_IsString(item) && item->valuestring != NULL) {
+            unit_log(PU_LOG_INFO, "Removing %s because it is gone from Pepeunit storage",
+                     item->valuestring);
+            (void)remove_trusted_device(bridge, item->valuestring, 0xFFFF);
+        }
+    }
+    cJSON_Delete(leaves);
+}
+
 static void process_zigbee_command(zigbee_bridge_t *bridge, const uint8_t *payload, size_t length)
 {
     cJSON *root = cJSON_ParseWithLength((const char *)payload, length);
@@ -1176,47 +1398,79 @@ static cJSON *unwrap_remote_state(cJSON *remote)
     return remote;
 }
 
-static void merge_remote_devices(zigbee_bridge_t *bridge, cJSON *remote)
+static bool remote_has_ieee(const cJSON *remote_devices, const char *ieee_hex)
+{
+    const cJSON *device = NULL;
+    cJSON_ArrayForEach(device, remote_devices) {
+        cJSON *ieee = cJSON_GetObjectItemCaseSensitive(device, "ieee");
+        if (cJSON_IsString(ieee) && ieee_equal(ieee->valuestring, ieee_hex)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void apply_remote_devices(zigbee_bridge_t *bridge, cJSON *remote)
 {
     cJSON *remote_devices = cJSON_IsObject(remote)
                                 ? cJSON_GetObjectItemCaseSensitive(remote, "devices")
                                 : NULL;
     if (!cJSON_IsArray(remote_devices)) {
+        unit_log(PU_LOG_INFO, "Pepeunit storage has no device list; keeping local roster");
         return;
     }
+
     xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
     cJSON *local_devices = registry_devices(bridge);
+    int removed = 0;
+    cJSON *local = NULL;
+    cJSON_ArrayForEach(local, local_devices) {
+        cJSON *ieee = cJSON_GetObjectItemCaseSensitive(local, "ieee");
+        if (!cJSON_IsString(ieee) || remote_has_ieee(remote_devices, ieee->valuestring)) {
+            continue;
+        }
+        if (cJSON_IsArray(bridge->pending_leaves)) {
+            cJSON_AddItemToArray(bridge->pending_leaves, cJSON_CreateString(ieee->valuestring));
+        }
+        ++removed;
+    }
+
+    cJSON *replacement = cJSON_CreateArray();
     cJSON *remote_device = NULL;
+    int kept = 0;
     cJSON_ArrayForEach(remote_device, remote_devices) {
         cJSON *ieee = cJSON_GetObjectItemCaseSensitive(remote_device, "ieee");
         if (!cJSON_IsString(ieee)) {
             continue;
         }
-        cJSON *local = registry_find_by_ieee(bridge, ieee->valuestring);
-        if (local == NULL) {
-            cJSON *copy = cJSON_Duplicate(remote_device, true);
-            if (copy != NULL) {
-                cJSON_DeleteItemFromObjectCaseSensitive(copy, "trusted");
-                cJSON_AddTrueToObject(copy, "trusted");
-                if (cJSON_GetObjectItemCaseSensitive(copy, "status") == NULL) {
-                    cJSON_AddStringToObject(copy, "status", "unknown");
-                }
-                cJSON_AddItemToArray(local_devices, copy);
-            }
+        cJSON *copy = cJSON_Duplicate(remote_device, true);
+        if (copy == NULL) {
             continue;
         }
-        cJSON *remote_endpoints = cJSON_GetObjectItemCaseSensitive(remote_device, "endpoints");
-        cJSON *local_endpoints = cJSON_GetObjectItemCaseSensitive(local, "endpoints");
-        if (cJSON_IsArray(remote_endpoints) &&
-            (!cJSON_IsArray(local_endpoints) || cJSON_GetArraySize(local_endpoints) == 0)) {
-            cJSON_DeleteItemFromObjectCaseSensitive(local, "endpoints");
-            cJSON_AddItemToObject(local, "endpoints", cJSON_Duplicate(remote_endpoints, true));
+        cJSON *local_match = registry_find_by_ieee(bridge, ieee->valuestring);
+        cJSON *remote_endpoints = cJSON_GetObjectItemCaseSensitive(copy, "endpoints");
+        cJSON *local_endpoints = local_match != NULL
+                                     ? cJSON_GetObjectItemCaseSensitive(local_match, "endpoints")
+                                     : NULL;
+        if (!cJSON_IsArray(remote_endpoints) && cJSON_IsArray(local_endpoints) &&
+            cJSON_GetArraySize(local_endpoints) > 0) {
+            cJSON_DeleteItemFromObjectCaseSensitive(copy, "endpoints");
+            cJSON_AddItemToObject(copy, "endpoints", cJSON_Duplicate(local_endpoints, true));
         }
-        cJSON_DeleteItemFromObjectCaseSensitive(local, "trusted");
-        cJSON_AddTrueToObject(local, "trusted");
+        cJSON_DeleteItemFromObjectCaseSensitive(copy, "trusted");
+        cJSON_AddTrueToObject(copy, "trusted");
+        if (cJSON_GetObjectItemCaseSensitive(copy, "status") == NULL) {
+            cJSON_AddStringToObject(copy, "status", "unknown");
+        }
+        cJSON_AddItemToArray(replacement, copy);
+        ++kept;
     }
+    cJSON_DeleteItemFromObjectCaseSensitive(bridge->registry, "devices");
+    cJSON_AddItemToObject(bridge->registry, "devices", replacement);
     registry_commit_locked(bridge);
     xSemaphoreGive(bridge->registry_lock);
+    unit_log(PU_LOG_INFO, "Pepeunit storage is the Zigbee roster: %d device(s), %d removed",
+             kept, removed);
 }
 
 static void registry_sync_task(void *argument)
@@ -1230,12 +1484,39 @@ static void registry_sync_task(void *argument)
     size_t remote_length = 0;
     if (pu_client_get_state_storage(bridge->client, &remote_state, &remote_length) == ESP_OK &&
         remote_state != NULL && remote_length > 0) {
-        unit_log(PU_LOG_INFO, "Restoring trusted devices from Pepeunit storage");
         cJSON *remote = unwrap_remote_state(cJSON_ParseWithLength(remote_state, remote_length));
-        merge_remote_devices(bridge, remote);
+        zigbee_network_identity_t identity = {0};
+        if (parse_network_identity(bridge->client, remote, &identity)) {
+            xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
+            wipe_bytes(bridge->restore.network_key, sizeof(bridge->restore.network_key));
+            bridge->restore = identity;
+            xSemaphoreGive(bridge->registry_lock);
+            wipe_bytes(&identity, sizeof(identity));
+            unit_log(PU_LOG_INFO,
+                     "Loaded Zigbee network identity from Pepeunit storage pan=0x%04x channel=%u",
+                     bridge->restore.pan_id, bridge->restore.channel);
+        } else {
+            cJSON *devices = cJSON_IsObject(remote)
+                                 ? cJSON_GetObjectItemCaseSensitive(remote, "devices")
+                                 : NULL;
+            int device_count = cJSON_IsArray(devices) ? cJSON_GetArraySize(devices) : 0;
+            if (device_count > 0) {
+                unit_log(PU_LOG_WARNING,
+                         "Pepeunit storage has %d device(s) but no network key; radio network cannot "
+                         "be rebuilt until this coordinator forms once and stores the key",
+                         device_count);
+            } else {
+                unit_log(PU_LOG_INFO, "Pepeunit storage has no restorable Zigbee network identity");
+            }
+        }
+        unit_log(PU_LOG_INFO, "Syncing Zigbee roster from Pepeunit storage");
+        apply_remote_devices(bridge, remote);
         cJSON_Delete(remote);
+    } else {
+        unit_log(PU_LOG_INFO, "No Pepeunit Zigbee storage yet");
     }
     free(remote_state);
+    xEventGroupSetBits(bridge->boot_events, ZB_BOOT_STORAGE_READY);
     persist_and_publish_state(bridge);
 
     uint32_t interval_ms = bridge->settings.registry_sync_interval_seconds * 1000U;
@@ -1268,6 +1549,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
             esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_FORMATION);
         } else if (status == ESP_OK) {
             unit_log(PU_LOG_INFO, "Zigbee network restored");
+            process_pending_leaves(s_bridge);
             request_state_publish();
         }
         break;
@@ -1275,6 +1557,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
         if (status == ESP_OK) {
             unit_log(PU_LOG_INFO, "Zigbee network formed, opening for joins");
             esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
+            process_pending_leaves(s_bridge);
         } else {
             esp_zb_scheduler_alarm(start_commissioning, ESP_ZB_BDB_MODE_NETWORK_FORMATION, 1000);
         }
@@ -1376,8 +1659,48 @@ static void zigbee_task(void *argument)
             .max_children = bridge->settings.max_children,
         },
     };
+    unit_log(PU_LOG_INFO, "Waiting for Pepeunit storage before starting Zigbee");
+    xEventGroupWaitBits(bridge->boot_events, ZB_BOOT_STORAGE_READY, pdFALSE, pdTRUE,
+                        portMAX_DELAY);
     esp_zb_init(&config);
-    esp_zb_set_primary_network_channel_set(1UL << bridge->settings.channel);
+
+    uint32_t channel_mask = 1UL << bridge->settings.channel;
+    zigbee_network_identity_t restore = {0};
+    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
+    restore = bridge->restore;
+    xSemaphoreGive(bridge->registry_lock);
+    bool factory_new = esp_zb_bdb_is_factory_new();
+    if (restore.valid) {
+        zigbee_network_identity_t local = {0};
+        bool have_local = !factory_new && capture_local_identity(&local);
+        if (have_local && identities_match(&local, &restore)) {
+            channel_mask = 1UL << restore.channel;
+            unit_log(PU_LOG_INFO,
+                     "Local Zigbee NVRAM matches Pepeunit storage pan=0x%04x channel=%u",
+                     restore.pan_id, restore.channel);
+        } else if (!factory_new) {
+            wipe_bytes(&local, sizeof(local));
+            wipe_bytes(&restore, sizeof(restore));
+            unit_log(PU_LOG_WARNING,
+                     "Local Zigbee NVRAM differs from Pepeunit storage; factory-reset to adopt it");
+            esp_zb_factory_reset();
+            vTaskDelete(NULL);
+            return;
+        } else {
+            apply_network_identity(&restore);
+            channel_mask = 1UL << restore.channel;
+            unit_log(PU_LOG_INFO, "Adopting Zigbee radio network from Pepeunit storage pan=0x%04x channel=%u",
+                     restore.pan_id, restore.channel);
+        }
+        wipe_bytes(&local, sizeof(local));
+        wipe_bytes(&restore, sizeof(restore));
+    } else if (factory_new) {
+        unit_log(PU_LOG_INFO, "No Zigbee identity in storage; forming a new network on channel %u",
+                 bridge->settings.channel);
+    } else {
+        unit_log(PU_LOG_INFO, "No Zigbee identity in storage; keeping local NVRAM");
+    }
+    esp_zb_set_primary_network_channel_set(channel_mask);
 
     esp_zb_ep_list_t *endpoints = esp_zb_ep_list_create();
     esp_zb_cluster_list_t *clusters = esp_zb_zcl_cluster_list_create();
@@ -1463,8 +1786,10 @@ esp_err_t zigbee_bridge_create(pu_client_t *client, zigbee_bridge_t **output)
     bridge->rx_queue = xQueueCreate(bridge->settings.rx_queue_size, sizeof(rx_frame_t));
     bridge->cmd_queue = xQueueCreate(COMMAND_QUEUE_SIZE, sizeof(cmd_message_t));
     bridge->registry_lock = xSemaphoreCreateMutex();
+    bridge->boot_events = xEventGroupCreate();
     if (bridge->tx_queue == NULL || bridge->rx_queue == NULL ||
-        bridge->cmd_queue == NULL || bridge->registry_lock == NULL) {
+        bridge->cmd_queue == NULL || bridge->registry_lock == NULL ||
+        bridge->boot_events == NULL) {
         if (bridge->tx_queue != NULL) {
             vQueueDelete(bridge->tx_queue);
         }
@@ -1477,10 +1802,23 @@ esp_err_t zigbee_bridge_create(pu_client_t *client, zigbee_bridge_t **output)
         if (bridge->registry_lock != NULL) {
             vSemaphoreDelete(bridge->registry_lock);
         }
+        if (bridge->boot_events != NULL) {
+            vEventGroupDelete(bridge->boot_events);
+        }
         free(bridge);
         return ESP_ERR_NO_MEM;
     }
     registry_load(bridge);
+    bridge->pending_leaves = cJSON_CreateArray();
+    if (bridge->pending_leaves == NULL) {
+        vQueueDelete(bridge->tx_queue);
+        vQueueDelete(bridge->rx_queue);
+        vQueueDelete(bridge->cmd_queue);
+        vSemaphoreDelete(bridge->registry_lock);
+        vEventGroupDelete(bridge->boot_events);
+        free(bridge);
+        return ESP_ERR_NO_MEM;
+    }
     s_bridge = bridge;
     *output = bridge;
     return ESP_OK;
@@ -1514,11 +1852,11 @@ esp_err_t zigbee_bridge_start(zigbee_bridge_t *bridge)
         return ESP_ERR_INVALID_ARG;
     }
     start_wall_clock_sync();
-    if (xTaskCreate(zigbee_task, "zigbee", 8192, bridge, 5, NULL) != pdPASS ||
+    if (xTaskCreate(registry_sync_task, "registry_sync", 8192, bridge, 3, &s_sync_task) != pdPASS ||
+        xTaskCreate(zigbee_task, "zigbee", 8192, bridge, 5, NULL) != pdPASS ||
         xTaskCreate(tx_task, "zigbee_tx", 4096, bridge, 5, NULL) != pdPASS ||
         xTaskCreate(rx_task, "zigbee_rx", 6144, bridge, 5, NULL) != pdPASS ||
-        xTaskCreate(command_task, "zigbee_cmd", 6144, bridge, 5, NULL) != pdPASS ||
-        xTaskCreate(registry_sync_task, "registry_sync", 8192, bridge, 3, &s_sync_task) != pdPASS) {
+        xTaskCreate(command_task, "zigbee_cmd", 6144, bridge, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

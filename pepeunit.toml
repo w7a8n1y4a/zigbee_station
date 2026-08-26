@@ -33,14 +33,17 @@ steps = [
     "При первом старте проверить и импортировать env.json и schema.json из staging-разделов flash",
     "После проверки сохранить конфигурацию в NVS; при обновлении env/schema зеркалировать её обратно в staging",
     "Восстановить локальный кэш доверенных устройств из NVS",
-    "Запустить Zigbee Coordinator и сформировать сеть при первом старте",
     "Подключиться к Wi-Fi и MQTT с JWT в качестве username",
-    "После MQTT восстановить состав сети из Pepeunit storage и опубликовать zigbee_state/pepeunit",
+    "Каждый старт сначала синхронизирует Zigbee состояние с Pepeunit storage: storage — источник правды для ключа сети, PAN, IEEE координатора и состава устройств",
+    "Если локальный NVRAM пуст или не совпадает со storage — принять сеть из storage; записи, которых нет в storage, удалить локально и из радиосети",
+    "После синхронизации поднять coordinator и открыть join при формировании новой сети",
+    "Публиковать zigbee_state/pepeunit без network_key; в storage писать полный снимок, включая зашифрованный ключ",
+    "Любое локальное изменение состава (join, leave, remove) сразу записывать в Pepeunit storage",
     "Подписаться на системные и Zigbee input topics",
     "Передавать APS/ZCL команды из MQTT в Zigbee сеть",
     "Отвечать на ZCL Time Read Attributes с координатора и не публиковать эти кадры в MQTT",
     "Публиковать сырые APS кадры в zigbee_event/pepeunit с IEEE отправителя",
-    "Хранить доверенный состав сети в Pepeunit storage и публиковать его в zigbee_state/pepeunit",
+    "Хранить в Pepeunit storage состав сети вместе с зашифрованным network_key, чтобы новая плата с теми же кредами подняла ту же Zigbee сеть",
     "Обновлять compiled firmware через inactive OTA slot и bootloader rollback"
 ]
 
