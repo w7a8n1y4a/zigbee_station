@@ -2,8 +2,10 @@
 #include "esp_check.h"
 #include "esp_coex_i154.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_zigbee_core.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -28,10 +30,36 @@ static void handle_client_config_reload(
     if (err != ESP_OK) {
         unit_log(PU_LOG_ERROR, "Failed to replace flash staging: env=%d schema=%d (%s)",
                  env_changed, schema_changed, esp_err_to_name(err));
+    } else {
+        unit_log(PU_LOG_INFO, "Replaced flash config: env=%d schema=%d",
+                 env_changed, schema_changed);
+    }
+    if (!env_changed) {
         return;
     }
-    unit_log(PU_LOG_INFO, "Replaced flash config: env=%d schema=%d",
-             env_changed, schema_changed);
+    unit_log(PU_LOG_INFO, "Env updated; restarting so Wi-Fi reconnects without Zigbee radio");
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+}
+
+static void wait_for_wifi_ip(void)
+{
+    unit_log(PU_LOG_INFO, "Waiting for Wi-Fi before starting Zigbee");
+    int64_t started_ms = esp_timer_get_time() / 1000;
+    for (;;) {
+        esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        esp_netif_ip_info_t ip = {0};
+        if (netif != NULL && esp_netif_get_ip_info(netif, &ip) == ESP_OK &&
+            ip.ip.addr != 0) {
+            unit_log(PU_LOG_INFO, "Wi-Fi is up; starting Zigbee");
+            return;
+        }
+        if ((esp_timer_get_time() / 1000) - started_ms >= 90000) {
+            unit_log(PU_LOG_WARNING, "Wi-Fi still down; starting Zigbee anyway");
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
 }
 
 static esp_err_t init_xiao_onboard_antenna(void)
@@ -81,8 +109,6 @@ void app_main(void)
         },
     };
     ESP_ERROR_CHECK(esp_zb_platform_config(&zigbee_platform));
-    ESP_ERROR_CHECK(esp_coex_wifi_i154_enable());
-    unit_log(PU_LOG_INFO, "Wi-Fi/IEEE 802.15.4 coexistence enabled");
 
     pu_client_t *client = NULL;
     pu_client_config_t client_config = PU_CLIENT_CONFIG_DEFAULT();
@@ -112,6 +138,9 @@ void app_main(void)
         return;
     }
     unit_log_bind(client);
+    wait_for_wifi_ip();
+    ESP_ERROR_CHECK(esp_coex_wifi_i154_enable());
+    unit_log(PU_LOG_INFO, "Wi-Fi/IEEE 802.15.4 coexistence enabled");
     ESP_ERROR_CHECK(zigbee_bridge_start(bridge));
 
     const esp_partition_t *running = esp_ota_get_running_partition();

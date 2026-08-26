@@ -4,6 +4,7 @@ idf_component_register(
         "config_store.c"
         "unit_log.c"
         "zigbee_bridge.c"
+        "zigbee_snapshot.c"
     INCLUDE_DIRS "."
     REQUIRES
         app_update
