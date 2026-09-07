@@ -26,6 +26,7 @@
 #define SNAPSHOT_PREFIX_MAX 8192
 #define SNAPSHOT_PART_MAX 2048
 #define SNAPSHOT_KEY_MAX 24
+#define SNAPSHOT_UNWRAP_MAX 8
 
 static void wipe(void *data, size_t length)
 {
@@ -293,14 +294,16 @@ typedef struct {
     size_t chunk_bytes;
     cJSON *devices;
     int brace_depth;
+    int unwrap_layers;
+    bool unwrap_esc[SNAPSHOT_UNWRAP_MAX];
     bool in_string;
     bool str_escape;
     bool collecting_key;
     bool maybe_key;
     bool after_state_colon;
-    bool unescaping;
-    bool unescape_slash;
+    bool begun;
     bool saw_nvram;
+    bool nested_wrap;
     bool in_parts;
     bool parts_array_open;
     bool in_part_string;
@@ -429,6 +432,53 @@ static void fail_pull(snapshot_pull_t *p, bool overflow)
     }
 }
 
+static void reset_snapshot_document(snapshot_pull_t *p)
+{
+    p->prefix_len = 0;
+    p->brace_depth = 0;
+    p->in_string = false;
+    p->str_escape = false;
+    p->collecting_key = false;
+    p->maybe_key = false;
+    p->saw_nvram = false;
+    p->key_len = 0;
+    p->key[0] = '\0';
+}
+
+static char decode_json_escape(char c)
+{
+    if (c == 'n') {
+        return '\n';
+    }
+    if (c == 'r') {
+        return '\r';
+    }
+    if (c == 't') {
+        return '\t';
+    }
+    if (c == 'b') {
+        return '\b';
+    }
+    if (c == 'f') {
+        return '\f';
+    }
+    return c;
+}
+
+static bool push_state_string_wrap(snapshot_pull_t *p)
+{
+    if (p->unwrap_layers >= SNAPSHOT_UNWRAP_MAX) {
+        return false;
+    }
+    if (p->unwrap_layers > 0) {
+        p->nested_wrap = true;
+    }
+    reset_snapshot_document(p);
+    p->unwrap_esc[p->unwrap_layers] = false;
+    p->unwrap_layers++;
+    return true;
+}
+
 static void feed_json_byte(snapshot_pull_t *p, char c)
 {
     if (p->failed) {
@@ -491,6 +541,8 @@ static void feed_json_byte(snapshot_pull_t *p, char c)
     }
 
     if (p->prefix_len + 1U >= sizeof(p->prefix)) {
+        unit_log(PU_LOG_ERROR, "Snapshot header exceeded %u bytes before nvram parts",
+                 (unsigned)sizeof(p->prefix));
         fail_pull(p, true);
         return;
     }
@@ -547,7 +599,7 @@ static void feed_json_byte(snapshot_pull_t *p, char c)
     if (c != ':') {
         return;
     }
-    if (strcmp(p->key, "state") == 0 && p->brace_depth == 1) {
+    if (strcmp(p->key, "state") == 0) {
         p->after_state_colon = true;
     } else if (strcmp(p->key, "nvram") == 0) {
         p->saw_nvram = true;
@@ -561,40 +613,53 @@ static void feed_wire_byte(snapshot_pull_t *p, char c)
     if (p->failed) {
         return;
     }
+
+    int layer = 0;
+    while (layer < p->unwrap_layers) {
+        if (p->unwrap_esc[layer]) {
+            p->unwrap_esc[layer] = false;
+            c = decode_json_escape(c);
+            layer++;
+            continue;
+        }
+        if (c == '\\') {
+            p->unwrap_esc[layer] = true;
+            return;
+        }
+        if (c == '"') {
+            p->unwrap_layers = layer;
+            memset(p->unwrap_esc, 0, sizeof(p->unwrap_esc));
+            return;
+        }
+        layer++;
+    }
+
     if (p->after_state_colon) {
         if (is_json_ws(c)) {
-            feed_json_byte(p, c);
             return;
         }
         p->after_state_colon = false;
         if (c == '"') {
-            p->unescaping = true;
-            p->unescape_slash = false;
-            return;
-        }
-    }
-    if (p->unescaping) {
-        if (p->unescape_slash) {
-            p->unescape_slash = false;
-            if (c == 'n') {
-                c = '\n';
-            } else if (c == 'r') {
-                c = '\r';
-            } else if (c == 't') {
-                c = '\t';
+            if (!push_state_string_wrap(p)) {
+                fail_pull(p, false);
             }
-            feed_json_byte(p, c);
-            return;
-        }
-        if (c == '\\') {
-            p->unescape_slash = true;
-            return;
-        }
-        if (c == '"') {
-            p->unescaping = false;
             return;
         }
     }
+
+    if (!p->begun) {
+        if (is_json_ws(c)) {
+            return;
+        }
+        p->begun = true;
+        if (c == '"') {
+            if (!push_state_string_wrap(p)) {
+                fail_pull(p, false);
+            }
+            return;
+        }
+    }
+
     feed_json_byte(p, c);
 }
 
@@ -605,7 +670,7 @@ static esp_err_t snapshot_feed(void *context, const void *data, size_t length)
     for (size_t index = 0; index < length; ++index) {
         feed_wire_byte(p, bytes[index]);
         if (p->failed) {
-            return p->overflow ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_RESPONSE;
+            return p->overflow ? ESP_ERR_INVALID_SIZE : ESP_ERR_INVALID_RESPONSE;
         }
     }
     return ESP_OK;
@@ -826,9 +891,13 @@ esp_err_t zigbee_snapshot_pull(pu_client_t *client, zigbee_snapshot_t *snapshot)
         return err;
     }
     if (p->failed) {
-        err = p->overflow ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_RESPONSE;
+        err = p->overflow ? ESP_ERR_INVALID_SIZE : ESP_ERR_INVALID_RESPONSE;
         snapshot_pull_release(p);
         return err;
+    }
+    if (p->nested_wrap) {
+        unit_log(PU_LOG_WARNING,
+                 "Pepeunit storage had nested state wrappers; a single snapshot will replace it");
     }
 
     if (p->in_parts) {
