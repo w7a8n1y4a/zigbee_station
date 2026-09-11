@@ -1071,8 +1071,7 @@ static void process_zigbee_command(zigbee_bridge_t *bridge, const uint8_t *paylo
             publish_event(bridge, "remove_device", data);
         }
         free(ieee_hex);
-    } else if (strcmp(type->valuestring, "get_state") == 0 ||
-               strcmp(type->valuestring, "registry_sync") == 0) {
+    } else if (strcmp(type->valuestring, "get_state") == 0) {
         request_state_publish();
     } else {
         cJSON *data = cJSON_CreateObject();

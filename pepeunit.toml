@@ -1,57 +1,71 @@
 [general]
-name = "Zigbee Station ESP32-C6"
-description = "Универсальный двунаправленный Zigbee ↔ MQTT Coordinator для Pepeunit"
+name = "Zigbee2Mqtt Station ESP32-C6"
+description = "Поднимает `Zigbee Coordinator` на `ESP32-C6` и пробрасывает сырые `APS` кадры между `Zigbee` сетью и `MQTT`. Синхронизирует состав сети с хранилищем `Pepeunit`, чтобы новая плата с теми же кредами подняла ту же сеть"
 language = "C (ESP-IDF)"
-hardware = ["Seeed Studio XIAO ESP32-C6 4MB", "IEEE 802.15.4", "Wi-Fi"]
-stack = ["ESP-IDF 5.4", "ESP Zigbee SDK 1.6.8", "ESP-MQTT"]
-version = "0.1.0"
+hardware = ["esp32c6"]
+firmware = [
+  {name = "zigbee_station.bin", link = "https://git.pepemoss.com/pepe/pepeunit/units/esp32/zigbee_station/-/releases"}
+]
+stack = [
+  {name = "ESP-IDF 5.4", link = "https://docs.espressif.com/projects/esp-idf/en/v5.4.2/esp32c6/index.html"},
+  {name = "esp-zigbee-lib 1.6.8", link = "https://components.espressif.com/components/espressif/esp-zigbee-lib"},
+  {name = "pepeunit_esp_idf_client", link = "https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_esp_idf_client"}
+]
+version = "1.3.0"
 license = "AGPL v3 License"
 authors = [
-    {name = "Ivan Serebrennikov", email = "admin@silberworks.com"}
+  {name = "Ivan Serebrennikov", email = "admin@silberworks.com"}
 ]
 
 [env_description]
-PUC_WIFI_SSID = "Имя Wi-Fi сети"
-PUC_WIFI_PASS = "Пароль Wi-Fi сети"
-ZIGBEE_CHANNEL = "Zigbee channel от 11 до 26"
-ZIGBEE_PERMIT_JOIN_SECONDS = "Время открытия сети для подключения устройств, максимум 254 секунды"
-ZIGBEE_MAX_CHILDREN = "Максимальное количество непосредственных дочерних устройств Coordinator"
-ZIGBEE_TX_QUEUE_SIZE = "Размер очереди MQTT → Zigbee"
-ZIGBEE_RX_QUEUE_SIZE = "Размер очереди Zigbee → MQTT"
-ZIGBEE_REGISTRY_SYNC_INTERVAL = "Интервал резервного копирования registry в Pepeunit, секунды"
-ZIGBEE_DEFAULT_TX_RADIUS = "Максимальное число Zigbee hops, 0 выбирает значение стека"
-ZIGBEE_DEFAULT_TX_ACK = "Запрашивать APS ACK по умолчанию"
-ZIGBEE_TIMEZONE_OFFSET = "Смещение локального времени от UTC в секундах для ответов Time cluster, например 10800 для UTC+3"
+ZIGBEE_CHANNEL = "Канал `Zigbee` от `11` до `26`"
+ZIGBEE_PERMIT_JOIN_SECONDS = "Время открытия сети для подключения устройств в секундах, максимум `254`"
+ZIGBEE_MAX_CHILDREN = "Максимальное количество непосредственных дочерних устройств `Coordinator`"
+ZIGBEE_TX_QUEUE_SIZE = "Размер очереди `MQTT` → `Zigbee`"
+ZIGBEE_RX_QUEUE_SIZE = "Размер очереди `Zigbee` → `MQTT`"
+ZIGBEE_REGISTRY_SYNC_INTERVAL = "Интервал резервного копирования registry в `Pepeunit`, секунды"
+ZIGBEE_DEFAULT_TX_RADIUS = "Максимальное число `Zigbee` hops, `0` выбирает значение стека"
+ZIGBEE_DEFAULT_TX_ACK = "Запрашивать `APS ACK` по умолчанию: `true` или `false`"
+ZIGBEE_TIMEZONE_OFFSET = "Смещение локального времени от `UTC` в секундах для ответов `Time` cluster, например `10800` для `UTC+3`"
+PUC_WIFI_SSID = "Имя сети `WiFi`"
+PUC_WIFI_PASS = "Пароль от сети `WiFi`"
 
 [topic_assignment]
-"zigbee_command/pepeunit" = "Команды permit_join, remove_device, get_state и aps_send"
-"zigbee_state/pepeunit" = "Состав доверенных устройств и параметры сети; тот же JSON пишется в Pepeunit storage"
-"zigbee_event/pepeunit" = "Сырые APS кадры и статусы команд; в кадре указаны source_address и source_ieee"
+"zigbee_command/pepeunit" = "Принимает JSON-команды (входящие). Примеры: `{\"type\": \"permit_join\", \"seconds\": 180}`, `{\"type\": \"remove_device\", \"ieee\": \"aabbccddeeff0011\"}`, `{\"type\": \"get_state\"}`, `{\"type\": \"aps_send\", \"destination\": {\"mode\": \"short\", \"address\": 4660, \"endpoint\": 1}, \"cluster_id\": 6, \"aps_payload_hex\": \"010102\"}`"
+"zigbee_state/pepeunit" = "Публикует JSON состава сети (исходящий): канал, PAN, IEEE координатора, `permit_join_seconds` и список доверенных устройств. `network_key` в `MQTT` не отправляется"
+"zigbee_event/pepeunit" = "Публикует события (исходящие): сырой кадр `aps_received` с `source_address`, `source_ieee`, `aps_payload_hex`; статусы `permit_join`, `remove_device`, `tx_rejected`, `tx_error`, `command_rejected`"
 
 [work_algorithm]
 steps = [
-    "При первом старте проверить и импортировать env.json и schema.json из staging-разделов flash",
-    "После проверки сохранить конфигурацию в NVS; при обновлении env/schema зеркалировать её обратно в staging",
-    "Восстановить локальный кэш доверенных устройств из NVS",
-    "Подключиться к Wi-Fi и MQTT с JWT в качестве username",
-    "Каждый старт сначала синхронизирует Zigbee состояние с Pepeunit storage: storage — источник правды для ключа сети, PAN, IEEE координатора и состава устройств",
-    "Если локальный NVRAM пуст или не совпадает со storage — принять сеть из storage; записи, которых нет в storage, удалить локально и из радиосети",
-    "После синхронизации поднять coordinator и открыть join при формировании новой сети",
-    "Публиковать zigbee_state/pepeunit без network_key; в storage писать полный снимок, включая зашифрованный ключ",
-    "Любое локальное изменение состава (join, leave, remove) сразу записывать в Pepeunit storage",
-    "Подписаться на системные и Zigbee input topics",
-    "Передавать APS/ZCL команды из MQTT в Zigbee сеть",
-    "Отвечать на ZCL Time Read Attributes с координатора и не публиковать эти кадры в MQTT",
-    "Публиковать сырые APS кадры в zigbee_event/pepeunit с IEEE отправителя",
-    "Хранить в Pepeunit storage состав сети вместе с зашифрованным network_key, чтобы новая плата с теми же кредами подняла ту же Zigbee сеть",
-    "Обновлять compiled firmware через inactive OTA slot и bootloader rollback"
+  "При первом старте `env.json` и `schema.json` копируются из flash в `NVS`",
+  "Подключение к `WiFi`",
+  "Подключение к `MQTT` брокеру",
+  "Из хранилища `Pepeunit` загружается снимок `Zigbee` сети: ключ, PAN, IEEE координатора и список устройств",
+  "Если снимка нет — создаётся новая сеть, join открыт на `ZIGBEE_PERMIT_JOIN_SECONDS` секунд",
+  "Если снимок есть — поднимается та же сеть; устройства, которых нет в снимке, удаляются",
+  "В `zigbee_state/pepeunit` публикуется состав сети без `network_key`; полный снимок с зашифрованным ключом пишется в хранилище `Pepeunit`",
+  "Подписка на входящие `MQTT` топики",
+  "Устройство ожидает активности в `zigbee` и `mqtt`",
+  "Далее описаны команды получаемые устройством из mqtt топика `zigbee_command/pepeunit`",
+  "`permit_join` - открывает сеть для подключения новых устройств. Без `seconds` берётся `ZIGBEE_PERMIT_JOIN_SECONDS`, `0` закрывает сеть. Пример: `{\"type\": \"permit_join\", \"seconds\": 180}`",
+  "`remove_device` - удаляет устройство из сети по `ieee` или `short_address`. Примеры: `{\"type\": \"remove_device\", \"ieee\": \"aabbccddeeff0011\"}`, `{\"type\": \"remove_device\", \"short_address\": 4660}`",
+  "`aps_send` - передаёт `APS` кадр во внутрь `zigbee` сети. Пример: `{\"type\": \"aps_send\", \"destination\": {\"mode\": \"short\", \"address\": 4660, \"endpoint\": 1}, \"cluster_id\": 6, \"aps_payload_hex\": \"010102\"}`",
+  "`aps_send` - то же через объект `zcl`. Пример: `{\"type\": \"aps_send\", \"destination\": {\"mode\": \"short\", \"address\": 4660, \"endpoint\": 1}, \"cluster_id\": 6, \"zcl\": {\"frame_control\": 1, \"command_id\": 2}}`",
+  "`get_state` - заставляет устройство опубликовать текущее состояние `zigbee` сети в топик `zigbee_state/pepeunit`. Пример: `{\"type\": \"get_state\"}`",
+  "Устройство постоянно ожидает активности в `zigbee` сети",
+  "Если другие `zigbee` устройства отправляют `APS` кадры, они пересылаются в топик `zigbee_event/pepeunit`; ответы `ZCL Time Read Attributes` обрабатываются локально и в `MQTT` не уходят",
+  "Любое локальное изменение состава (`join`, `leave`, `remove`) сразу записывается в хранилище `Pepeunit`"
 ]
 
 [installation]
 steps = [
-    "Установить esptool командой python -m pip install esptool",
-    "Поместить Makefile, zigbee_station.bin, env.json и schema.json в одну директорию",
-    "Подключить Seeed Studio XIAO ESP32-C6 по USB",
-    "Выполнить make install PORT=/dev/ttyACM0",
-    "Перезагрузить устройство; прошивка проверит JSON и перенесёт его в NVS"
+  "Установите `esptool` командой `python -m pip install esptool`",
+  "Создайте `Unit` в `Pepeunit`",
+  "Установите переменные окружения в `Pepeunit`",
+  "Скачайте архив с `env.json` и `schema.json` из `Pepeunit`; распакуйте архив",
+  "Скачайте `zigbee_station.bin` из [releases](https://git.pepemoss.com/pepe/pepeunit/units/esp32/zigbee_station/-/releases) в ту же директорию",
+  "Подключите `esp32c6` по `USB`",
+  "Выдайте права `sudo chmod 777 /dev/ttyACM0`",
+  "Выполните `esptool --chip esp32c6 --port /dev/ttyACM0 --baud 460800 write-flash 0x0 zigbee_station.bin && esptool --chip esp32c6 --port /dev/ttyACM0 --baud 460800 write-flash 0x1C000 env.json 0x20000 schema.json`",
+  "Перезагрузите устройство кнопкой `reset`"
 ]
