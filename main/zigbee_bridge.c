@@ -31,6 +31,9 @@
 #define COMMAND_QUEUE_SIZE 8
 #define NETWORK_KEY_BYTES 16
 #define ZB_BOOT_STORAGE_READY BIT0
+#define ZB_BROADCAST_ROUTER_COORDINATOR 0xFFFC
+#define MESH_REFRESH_MAX_DEVICES 64
+#define MESH_REFRESH_PING_GAP_MS 250
 #define ZCL_CLUSTER_ID_TIME 0x000A
 #define ZCL_CMD_READ_ATTRIBUTES 0x00
 #define ZCL_CMD_READ_ATTRIBUTES_RSP 0x01
@@ -1180,6 +1183,79 @@ static void registry_sync_task(void *argument)
     }
 }
 
+static size_t collect_roster_short_addresses(zigbee_bridge_t *bridge, uint16_t *addresses,
+                                             size_t capacity)
+{
+    size_t count = 0;
+    if (bridge == NULL || addresses == NULL || capacity == 0) {
+        return 0;
+    }
+    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, registry_devices(bridge)) {
+        cJSON *stored_short = cJSON_GetObjectItemCaseSensitive(item, "short_address");
+        if (!cJSON_IsNumber(stored_short) || stored_short->valueint <= 0 ||
+            stored_short->valueint > 0xFFF7 || count >= capacity) {
+            continue;
+        }
+        addresses[count++] = (uint16_t)stored_short->valueint;
+    }
+    xSemaphoreGive(bridge->registry_lock);
+    return count;
+}
+
+static void announce_coordinator_alive(void)
+{
+    esp_zb_zdo_permit_joining_req_param_t request = {
+        .dst_nwk_addr = ZB_BROADCAST_ROUTER_COORDINATOR,
+        .permit_duration = 0,
+        .tc_significance = 1,
+    };
+    esp_zb_zdo_permit_joining_req(&request, NULL, NULL);
+}
+
+static void ping_device_route(uint16_t short_address)
+{
+    esp_zb_zdo_ieee_addr_req_param_t request = {
+        .dst_nwk_addr = short_address,
+        .addr_of_interest = short_address,
+        .request_type = 0,
+        .start_index = 0,
+    };
+    esp_zb_zdo_ieee_addr_req(&request, NULL, NULL);
+}
+
+static void mesh_refresh_task(void *argument)
+{
+    zigbee_bridge_t *bridge = argument;
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    if (esp_zb_lock_acquire(pdMS_TO_TICKS(1000))) {
+        announce_coordinator_alive();
+        esp_zb_lock_release();
+    }
+    uint16_t addresses[MESH_REFRESH_MAX_DEVICES];
+    size_t count = collect_roster_short_addresses(bridge, addresses, MESH_REFRESH_MAX_DEVICES);
+    unit_log(PU_LOG_INFO, "Refreshing mesh routes for %u stored device(s)", (unsigned)count);
+    for (size_t index = 0; index < count; ++index) {
+        vTaskDelay(pdMS_TO_TICKS(MESH_REFRESH_PING_GAP_MS));
+        if (esp_zb_lock_acquire(pdMS_TO_TICKS(1000))) {
+            ping_device_route(addresses[index]);
+            esp_zb_lock_release();
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+static void start_mesh_refresh(zigbee_bridge_t *bridge)
+{
+    if (bridge == NULL) {
+        return;
+    }
+    if (xTaskCreate(mesh_refresh_task, "zb_mesh_refresh", 4096, bridge, 4, NULL) != pdPASS) {
+        unit_log(PU_LOG_WARNING, "Mesh refresh task was not started");
+    }
+}
+
 static void start_commissioning(uint8_t mode)
 {
     esp_zb_bdb_start_top_level_commissioning(mode);
@@ -1208,6 +1284,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
         } else if (status == ESP_OK) {
             unit_log(PU_LOG_INFO, "Zigbee network restored");
             request_state_publish();
+            start_mesh_refresh(s_bridge);
         }
         break;
     case ESP_ZB_BDB_SIGNAL_FORMATION:
