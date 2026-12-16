@@ -1,7 +1,10 @@
+#include <stdatomic.h>
+#include <string.h>
+
 #include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_coex_i154.h"
-#include "esp_log.h"
+#include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
@@ -19,47 +22,61 @@
 /* ESP-IDF 5.4 exports this symbol but omits its prototype from esp_coex_i154.h. */
 esp_err_t esp_coex_wifi_i154_enable(void);
 
+enum {
+    ENV_CHANGED = 1U << 0,
+    TOPICS_CHANGED = 1U << 1,
+};
+
+typedef struct {
+    TaskHandle_t task;
+    pu_client_t *client;
+    zigbee_bridge_t *bridge;
+    station_transport_t transport;
+} station_app_t;
+
+static station_app_t app;
+static atomic_bool wifi_has_ip;
 static const char *TAG = "app";
 
+static void handle_client_input(pu_client_t *client, const char *topic_key, const char *topic,
+                                const uint8_t *payload, size_t length, void *context)
+{
+    station_app_t *station = context;
+    zigbee_bridge_handle_mqtt(client, topic_key, topic, payload, length, station->bridge);
+}
+
 static void handle_client_config_reload(
-    pu_client_t *client, bool env_changed, bool schema_changed, void *context)
+    pu_client_t *client, bool env_changed, bool topics_changed, void *context)
 {
     (void)client;
+    station_app_t *station = context;
+    uint32_t events = (env_changed ? ENV_CHANGED : 0) | (topics_changed ? TOPICS_CHANGED : 0);
+    if (events != 0) {
+        xTaskNotify(station->task, events, eSetBits);
+    }
+}
+
+static void handle_wifi_ip(void *context, esp_event_base_t base, int32_t id, void *data)
+{
     (void)context;
-    esp_err_t err = pu_config_mirror_nvs_to_staging(env_changed, schema_changed);
-    if (err != ESP_OK) {
-        unit_log(PU_LOG_ERROR, "Failed to replace flash staging: env=%d schema=%d (%s)",
-                 env_changed, schema_changed, esp_err_to_name(err));
-    } else {
-        unit_log(PU_LOG_INFO, "Replaced flash config: env=%d schema=%d",
-                 env_changed, schema_changed);
-    }
-    if (!env_changed) {
-        return;
-    }
-    unit_log(PU_LOG_INFO, "Env updated; restarting so Wi-Fi reconnects without Zigbee radio");
-    vTaskDelay(pdMS_TO_TICKS(500));
-    esp_restart();
+    (void)base;
+    (void)id;
+    (void)data;
+    atomic_store(&wifi_has_ip, true);
 }
 
 static void wait_for_wifi_ip(void)
 {
     unit_log(PU_LOG_INFO, "Waiting for Wi-Fi before starting Zigbee");
     int64_t started_ms = esp_timer_get_time() / 1000;
-    for (;;) {
-        esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-        esp_netif_ip_info_t ip = {0};
-        if (netif != NULL && esp_netif_get_ip_info(netif, &ip) == ESP_OK &&
-            ip.ip.addr != 0) {
-            unit_log(PU_LOG_INFO, "Wi-Fi is up; starting Zigbee");
-            return;
-        }
+    while (!atomic_load(&wifi_has_ip)) {
         if ((esp_timer_get_time() / 1000) - started_ms >= 90000) {
             unit_log(PU_LOG_WARNING, "Wi-Fi still down; starting Zigbee anyway");
             return;
         }
         vTaskDelay(pdMS_TO_TICKS(500));
     }
+    unit_log(PU_LOG_INFO, "Wi-Fi is up; starting Zigbee");
 }
 
 static esp_err_t init_xiao_onboard_antenna(void)
@@ -78,27 +95,83 @@ static esp_err_t init_xiao_onboard_antenna(void)
     return ESP_OK;
 }
 
-static esp_err_t init_default_nvs(void)
+static bool transport_changed(const station_app_t *station)
 {
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_RETURN_ON_ERROR(nvs_flash_erase(), TAG, "erase default NVS");
-        err = nvs_flash_init();
-    }
-    return err;
+    char http_type[] = "https";
+    int64_t port = 1883;
+    (void)pu_client_env_get_string(station->client, "PU_HTTP_TYPE", http_type, sizeof(http_type));
+    (void)pu_client_env_get_int64(station->client, "PU_MQTT_PORT", &port);
+    return (strcmp(http_type, "http") == 0) != station->transport.allow_http ||
+           (port == 8883) != station->transport.mqtt_tls;
 }
 
-void app_main(void)
+static void reload_settings(station_app_t *station)
 {
-    ESP_ERROR_CHECK(init_xiao_onboard_antenna());
-    ESP_ERROR_CHECK(init_default_nvs());
-    ESP_ERROR_CHECK(pu_config_store_init());
-    bool imported_staging = false;
-    if (!pu_config_is_provisioned()) {
-        unit_log(PU_LOG_INFO, "Importing env.json and schema.json from flash staging partitions");
-        ESP_ERROR_CHECK(pu_config_import_staging());
-        imported_staging = true;
+    if (transport_changed(station)) {
+        unit_log(PU_LOG_CRITICAL, "HTTP or MQTT transport changed. Restarting station");
+        vTaskDelay(pdMS_TO_TICKS(500));
+        esp_restart();
     }
+    esp_err_t err = zigbee_bridge_reload_settings(station->bridge);
+    if (err == ESP_ERR_NOT_SUPPORTED) {
+        unit_log(PU_LOG_INFO, "Zigbee channel, child limit or queue changes apply after restart");
+    } else if (err != ESP_OK) {
+        unit_log(PU_LOG_ERROR, "Could not reload Zigbee settings (%s)", esp_err_to_name(err));
+    }
+}
+
+static bool running_firmware_pending(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    return esp_ota_get_state_partition(running, &state) == ESP_OK &&
+           state == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+static void supervise_station(station_app_t *station)
+{
+    bool pending_ota = running_firmware_pending();
+    int64_t next_ota_check_ms = 0;
+    bool was_online = false;
+    bool publish_state = false;
+
+    for (;;) {
+        uint32_t events = 0;
+        xTaskNotifyWait(0, UINT32_MAX, &events, pdMS_TO_TICKS(500));
+        if (events & ENV_CHANGED) {
+            reload_settings(station);
+        }
+
+        bool online = pu_client_is_connected(station->client) &&
+                      zigbee_bridge_radio_ready(station->bridge);
+        publish_state |= (events & TOPICS_CHANGED) != 0 || (online && !was_online);
+        was_online = online;
+        if (!online) {
+            continue;
+        }
+        if (publish_state) {
+            zigbee_bridge_request_state(station->bridge);
+            publish_state = false;
+        }
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        if (pending_ota && now_ms >= next_ota_check_ms) {
+            esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+            if (err == ESP_OK) {
+                pending_ota = false;
+                unit_log(PU_LOG_INFO, "New firmware confirmed after Zigbee and MQTT came online");
+            } else {
+                unit_log(PU_LOG_ERROR, "Could not confirm firmware (%s)", esp_err_to_name(err));
+                next_ota_check_ms = now_ms + 10000;
+            }
+        }
+    }
+}
+
+static esp_err_t start_station(station_app_t *station)
+{
+    ESP_RETURN_ON_ERROR(init_xiao_onboard_antenna(), TAG, "initialize onboard antenna");
+    ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "initialize default NVS");
+    ESP_RETURN_ON_ERROR(pu_config_provision(&station->transport), TAG, "load station .env");
 
     esp_zb_platform_config_t zigbee_platform = {
         .radio_config = {
@@ -108,46 +181,50 @@ void app_main(void)
             .host_connection_mode = ZB_HOST_CONNECTION_MODE_NONE,
         },
     };
-    ESP_ERROR_CHECK(esp_zb_platform_config(&zigbee_platform));
+    ESP_RETURN_ON_ERROR(esp_zb_platform_config(&zigbee_platform), TAG, "configure Zigbee platform");
 
-    pu_client_t *client = NULL;
-    pu_client_config_t client_config = PU_CLIENT_CONFIG_DEFAULT();
-    client_config.nvs_partition = PU_CONFIG_PARTITION;
-    client_config.nvs_namespace = PU_CONFIG_NAMESPACE;
-    client_config.env_key = PU_ENV_KEY;
-    client_config.schema_key = PU_SCHEMA_KEY;
-    client_config.env_max_bytes = PU_ENV_MAX_BYTES;
-    client_config.schema_max_bytes = PU_SCHEMA_MAX_BYTES;
-    client_config.manage_wifi = true;
-    client_config.callbacks.on_input = zigbee_bridge_handle_mqtt;
-    client_config.callbacks.on_config_reloaded = handle_client_config_reload;
-    ESP_ERROR_CHECK(pu_client_create(&client_config, &client));
-    if (imported_staging) {
-        ESP_ERROR_CHECK(pu_config_mark_provisioned());
+    pu_client_config_t config = PU_CLIENT_CONFIG_DEFAULT();
+    config.nvs_partition = PU_CONFIG_PARTITION;
+    config.nvs_namespace = PU_CONFIG_NAMESPACE;
+    config.env_key = PU_ENV_KEY;
+    config.schema_key = PU_TOPICS_KEY;
+    config.env_max_bytes = PU_ENV_MAX_BYTES;
+    config.manage_wifi = true;
+    config.allow_plain_http = station->transport.allow_http;
+    config.mqtt_tls = station->transport.mqtt_tls;
+    config.minimum_log_level = PU_LOG_INFO;
+    config.callbacks.on_input = handle_client_input;
+    config.callbacks.on_config_reloaded = handle_client_config_reload;
+    config.callbacks.context = station;
+    ESP_RETURN_ON_ERROR(pu_client_create(&config, &station->client), TAG, "create Pepeunit client");
+    ESP_RETURN_ON_ERROR(zigbee_bridge_create(station->client, &station->bridge), TAG,
+                        "create Zigbee bridge");
+    unit_log_bind(station->client);
+    esp_err_t loop_err = esp_event_loop_create_default();
+    if (loop_err != ESP_ERR_INVALID_STATE) {
+        ESP_RETURN_ON_ERROR(loop_err, TAG, "create default event loop");
     }
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, handle_wifi_ip, NULL),
+                        TAG, "watch Wi-Fi IP");
+    ESP_RETURN_ON_ERROR(pu_client_start(station->client), TAG, "start Pepeunit client");
 
-    zigbee_bridge_t *bridge = NULL;
-    ESP_ERROR_CHECK(zigbee_bridge_create(client, &bridge));
-    esp_err_t client_start_err = pu_client_start(client);
-    if (client_start_err != ESP_OK) {
-        unit_log_bind(client);
-        unit_log(PU_LOG_ERROR, "Pepeunit client startup failed: %s; restarting in 10 seconds",
-                 esp_err_to_name(client_start_err));
-        vTaskDelay(pdMS_TO_TICKS(10000));
-        esp_restart();
+    wait_for_wifi_ip();
+    ESP_RETURN_ON_ERROR(esp_coex_wifi_i154_enable(), TAG, "enable Wi-Fi/IEEE 802.15.4 coexistence");
+    unit_log(PU_LOG_INFO, "Wi-Fi/IEEE 802.15.4 coexistence enabled");
+    return zigbee_bridge_start(station->bridge);
+}
+
+void app_main(void)
+{
+    app.task = xTaskGetCurrentTaskHandle();
+    esp_err_t err = start_station(&app);
+    if (err != ESP_OK) {
+        unit_log(PU_LOG_ERROR, "Station startup failed (%s)", esp_err_to_name(err));
+        if (app.client != NULL || running_firmware_pending()) {
+            vTaskDelay(pdMS_TO_TICKS(10000));
+            esp_restart();
+        }
         return;
     }
-    unit_log_bind(client);
-    wait_for_wifi_ip();
-    ESP_ERROR_CHECK(esp_coex_wifi_i154_enable());
-    unit_log(PU_LOG_INFO, "Wi-Fi/IEEE 802.15.4 coexistence enabled");
-    ESP_ERROR_CHECK(zigbee_bridge_start(bridge));
-
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    esp_ota_img_states_t state;
-    if (esp_ota_get_state_partition(running, &state) == ESP_OK &&
-        state == ESP_OTA_IMG_PENDING_VERIFY) {
-        ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
-        unit_log(PU_LOG_INFO, "New firmware confirmed after successful startup");
-    }
+    supervise_station(&app);
 }

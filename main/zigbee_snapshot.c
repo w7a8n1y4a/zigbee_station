@@ -27,6 +27,7 @@
 #define SNAPSHOT_PART_MAX 2048
 #define SNAPSHOT_KEY_MAX 24
 #define SNAPSHOT_UNWRAP_MAX 8
+#define SNAPSHOT_WIRE_MAX (2U * 1024U * 1024U)
 
 static void wipe(void *data, size_t length)
 {
@@ -52,11 +53,58 @@ static esp_err_t read_encrypt_key(pu_client_t *client, char *value, size_t capac
     return pu_client_env_get_string(client, "PU_ENCRYPT_KEY", value, capacity);
 }
 
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static bool read_network_address(const cJSON *field, uint8_t address[8])
+{
+    if (!cJSON_IsString(field) || strlen(field->valuestring) != 16) {
+        return false;
+    }
+    for (size_t i = 0; i < 8; ++i) {
+        int hi = hex_nibble(field->valuestring[i * 2]);
+        int lo = hex_nibble(field->valuestring[i * 2 + 1U]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        address[i] = (uint8_t)((hi << 4) | lo);
+    }
+    const uint8_t zero[8] = {0};
+    return memcmp(address, zero, sizeof(zero)) != 0;
+}
+
+static void read_snapshot_network(const cJSON *root, zigbee_snapshot_network_t *identity)
+{
+    cJSON *network = cJSON_GetObjectItemCaseSensitive(root, "network");
+    cJSON *ext_pan = cJSON_GetObjectItemCaseSensitive(network, "extended_pan_id");
+    cJSON *ieee = cJSON_GetObjectItemCaseSensitive(network, "coordinator_ieee");
+    cJSON *key = cJSON_GetObjectItemCaseSensitive(network, "network_key");
+    if (!cJSON_IsString(key) || key->valuestring[0] == '\0' ||
+        strlen(key->valuestring) >= sizeof(identity->encrypted_key) ||
+        !read_network_address(ext_pan, identity->extended_pan_id) ||
+        !read_network_address(ieee, identity->coordinator_ieee)) {
+        return;
+    }
+    memcpy(identity->encrypted_key, key->valuestring, strlen(key->valuestring) + 1U);
+    identity->present = true;
+}
+
 static cJSON *unwrap_document(cJSON *root)
 {
-    while (root != NULL) {
+    for (unsigned depth = 0; root != NULL && depth <= SNAPSHOT_UNWRAP_MAX; ++depth) {
         if (cJSON_IsString(root) && root->valuestring != NULL) {
-            cJSON *nested = cJSON_Parse(root->valuestring);
+            cJSON *nested = cJSON_ParseWithOpts(root->valuestring, NULL, true);
             cJSON_Delete(root);
             root = nested;
             continue;
@@ -64,16 +112,18 @@ static cJSON *unwrap_document(cJSON *root)
         if (!cJSON_IsObject(root)) {
             break;
         }
-        if (cJSON_GetObjectItemCaseSensitive(root, "network") != NULL ||
+        if (root->child == NULL ||
+            cJSON_GetObjectItemCaseSensitive(root, "network") != NULL ||
             cJSON_GetObjectItemCaseSensitive(root, "devices") != NULL ||
             cJSON_GetObjectItemCaseSensitive(root, "nvram") != NULL) {
-            break;
+            return root;
         }
         cJSON *state = cJSON_DetachItemFromObjectCaseSensitive(root, "state");
         cJSON_Delete(root);
         root = state;
     }
-    return cJSON_IsObject(root) ? root : NULL;
+    cJSON_Delete(root);
+    return NULL;
 }
 
 static bool put_le16(uint8_t *dst, size_t cap, size_t *offset, uint16_t value)
@@ -147,16 +197,19 @@ static bool sparse_unpack(const uint8_t *src, size_t src_len, uint8_t *dst, size
 {
     memset(dst, 0xff, dst_len);
     size_t offset = 0;
+    size_t written_until = 0;
     while (offset < src_len) {
         uint16_t start = 0;
         uint16_t length = 0;
         if (!get_le16(src, src_len, &offset, &start) ||
             !get_le16(src, src_len, &offset, &length) ||
-            (size_t)start + length > dst_len || offset + length > src_len) {
+            length == 0 || start < written_until || (size_t)start + length > dst_len ||
+            offset + length > src_len) {
             return false;
         }
         memcpy(dst + start, src + offset, length);
         offset += length;
+        written_until = (size_t)start + length;
     }
     return true;
 }
@@ -172,22 +225,33 @@ static bool load_nvram_meta(const cJSON *nvram, size_t *nvram_size, size_t *pack
     *sparse = cJSON_IsString(codec) && codec->valuestring != NULL &&
               strcmp(codec->valuestring, NVRAM_CODEC_SPARSE) == 0;
     if (!cJSON_IsNumber(size_json) || !cJSON_IsNumber(chunk_json) || partition == NULL ||
+        (codec != NULL && !*sparse) ||
         size_json->valuedouble != (double)partition->size || chunk_json->valueint <= 0 ||
-        (size_t)chunk_json->valueint > NVRAM_CHUNK_BYTES) {
+        (size_t)chunk_json->valueint > NVRAM_CHUNK_BYTES ||
+        chunk_json->valuedouble != (double)chunk_json->valueint) {
         return false;
     }
     *nvram_size = (size_t)size_json->valuedouble;
     *chunk_bytes = (size_t)chunk_json->valueint;
-    *packed_size = *sparse && cJSON_IsNumber(packed_json) ? (size_t)packed_json->valuedouble
-                                                          : *nvram_size;
-    return *packed_size <= *nvram_size;
+    if (!*sparse) {
+        *packed_size = *nvram_size;
+        return packed_json == NULL || (cJSON_IsNumber(packed_json) &&
+                                       packed_json->valuedouble == (double)*nvram_size);
+    }
+    if (!cJSON_IsNumber(packed_json) || !(packed_json->valuedouble >= 1.0 &&
+                                         packed_json->valuedouble <= (double)*nvram_size)) {
+        return false;
+    }
+    *packed_size = (size_t)packed_json->valuedouble;
+    return packed_json->valuedouble == (double)*packed_size;
 }
 
 static bool decode_cipher_parts(pu_client_t *client, const cJSON *parts, uint8_t *buffer,
-                                size_t total)
+                                size_t total, size_t chunk_bytes)
 {
     char encrypt_key[ENCRYPT_KEY_MAX] = {0};
     if (read_encrypt_key(client, encrypt_key, sizeof(encrypt_key)) != ESP_OK) {
+        wipe(encrypt_key, sizeof(encrypt_key));
         return false;
     }
     int part_count = cJSON_GetArraySize(parts);
@@ -197,10 +261,11 @@ static bool decode_cipher_parts(pu_client_t *client, const cJSON *parts, uint8_t
         cJSON *part = cJSON_GetArrayItem(parts, index);
         uint8_t *plain = NULL;
         size_t plain_length = 0;
-        if (!cJSON_IsString(part) ||
+        const size_t limit = total - offset < chunk_bytes ? total - offset : chunk_bytes;
+        if (!cJSON_IsString(part) || strlen(part->valuestring) >= SNAPSHOT_PART_MAX ||
             pu_crypto_aes_gcm_decode(encrypt_key, part->valuestring, &plain, &plain_length) !=
                 ESP_OK ||
-            plain == NULL || plain_length == 0 || offset + plain_length > total) {
+            plain == NULL || plain_length != limit) {
             ok = false;
         } else {
             memcpy(buffer + offset, plain, plain_length);
@@ -230,28 +295,15 @@ static bool decode_nvram_object(pu_client_t *client, const cJSON *nvram, uint8_t
     int part_count = cJSON_GetArraySize(parts);
     size_t needed_parts =
         packed_size == 0 ? 0 : (packed_size + chunk_bytes - 1U) / chunk_bytes;
-    if (part_count < 0 || (size_t)part_count < needed_parts) {
+    if (part_count < 0 || (size_t)part_count != needed_parts) {
         return false;
-    }
-    if (packed_size == 0) {
-        if (!sparse) {
-            return false;
-        }
-        uint8_t *raw = malloc(nvram_size);
-        if (raw == NULL) {
-            return false;
-        }
-        memset(raw, 0xff, nvram_size);
-        *data = raw;
-        *size = nvram_size;
-        return true;
     }
 
     uint8_t *packed = malloc(packed_size);
     if (packed == NULL) {
         return false;
     }
-    if (!decode_cipher_parts(client, parts, packed, packed_size)) {
+    if (!decode_cipher_parts(client, parts, packed, packed_size, chunk_bytes)) {
         wipe(packed, packed_size);
         free(packed);
         return false;
@@ -278,8 +330,18 @@ static bool decode_nvram_object(pu_client_t *client, const cJSON *nvram, uint8_t
     return true;
 }
 
+typedef enum {
+    PARTS_PREFIX,
+    PARTS_OPEN,
+    PARTS_VALUE,
+    PARTS_IN_STRING,
+    PARTS_SEPARATOR,
+    PARTS_END,
+} parts_stage_t;
+
 typedef struct {
     pu_client_t *client;
+    size_t wire_len;
     char prefix[SNAPSHOT_PREFIX_MAX];
     size_t prefix_len;
     char key[SNAPSHOT_KEY_MAX];
@@ -293,8 +355,13 @@ typedef struct {
     size_t packed_size;
     size_t chunk_bytes;
     cJSON *devices;
+    zigbee_snapshot_network_t network;
     int brace_depth;
     int unwrap_layers;
+    int document_layer;
+    unsigned wrapper_braces;
+    unsigned snapshot_braces;
+    parts_stage_t parts_stage;
     bool unwrap_esc[SNAPSHOT_UNWRAP_MAX];
     bool in_string;
     bool str_escape;
@@ -302,15 +369,10 @@ typedef struct {
     bool maybe_key;
     bool after_state_colon;
     bool begun;
-    bool saw_nvram;
+    bool after_nvram_colon;
+    bool in_nvram_object;
     bool nested_wrap;
-    bool in_parts;
-    bool parts_array_open;
-    bool in_part_string;
-    bool part_escape;
-    bool parts_done;
     bool sparse;
-    bool have_encrypt;
     bool overflow;
     bool failed;
 } snapshot_pull_t;
@@ -343,10 +405,8 @@ static cJSON *parse_closed_prefix(snapshot_pull_t *p)
 
     char close[16];
     size_t n = 0;
-    if (p->in_parts) {
-        close[n++] = '[';
-        close[n++] = ']';
-    }
+    close[n++] = '[';
+    close[n++] = ']';
     while (braces > 0 && n + 1 < sizeof(close)) {
         close[n++] = '}';
         --braces;
@@ -361,14 +421,13 @@ static cJSON *parse_closed_prefix(snapshot_pull_t *p)
     memcpy(text, p->prefix, p->prefix_len);
     memcpy(text + p->prefix_len, close, n);
     text[total] = '\0';
-    cJSON *root = unwrap_document(cJSON_ParseWithLength(text, total));
+    cJSON *root = unwrap_document(cJSON_ParseWithLengthOpts(text, total + 1U, NULL, true));
     free(text);
     return root;
 }
 
 static bool begin_parts(snapshot_pull_t *p)
 {
-    p->in_parts = true;
     cJSON *root = parse_closed_prefix(p);
     if (root == NULL) {
         return false;
@@ -379,13 +438,12 @@ static bool begin_parts(snapshot_pull_t *p)
         cJSON_Delete(devices);
     }
     cJSON *nvram = cJSON_GetObjectItemCaseSensitive(root, "nvram");
-    bool ok = load_nvram_meta(nvram, &p->nvram_size, &p->packed_size, &p->chunk_bytes, &p->sparse);
+    bool ok = p->devices != NULL &&
+              load_nvram_meta(nvram, &p->nvram_size, &p->packed_size, &p->chunk_bytes, &p->sparse);
+    read_snapshot_network(root, &p->network);
     cJSON_Delete(root);
     if (!ok) {
         return false;
-    }
-    if (p->packed_size == 0) {
-        return p->sparse;
     }
     p->packed = malloc(p->packed_size);
     if (p->packed == NULL) {
@@ -394,16 +452,14 @@ static bool begin_parts(snapshot_pull_t *p)
     if (read_encrypt_key(p->client, p->encrypt_key, sizeof(p->encrypt_key)) != ESP_OK) {
         return false;
     }
-    p->have_encrypt = true;
+    p->snapshot_braces = (unsigned)p->brace_depth;
+    p->parts_stage = PARTS_OPEN;
     return true;
 }
 
 static bool accept_part(snapshot_pull_t *p)
 {
-    if (p->packed_size == 0) {
-        return p->part_len == 0;
-    }
-    if (!p->have_encrypt || p->packed == NULL) {
+    if (p->packed_off >= p->packed_size) {
         return false;
     }
     uint8_t *plain = NULL;
@@ -411,8 +467,9 @@ static bool accept_part(snapshot_pull_t *p)
     if (pu_crypto_aes_gcm_decode(p->encrypt_key, p->part, &plain, &plain_length) != ESP_OK) {
         return false;
     }
-    bool ok = plain != NULL && plain_length > 0 && p->packed_off + plain_length <= p->packed_size &&
-              plain_length <= p->chunk_bytes;
+    const size_t remaining = p->packed_size - p->packed_off;
+    const size_t expected = remaining < p->chunk_bytes ? remaining : p->chunk_bytes;
+    bool ok = plain != NULL && plain_length == expected;
     if (ok) {
         memcpy(p->packed + p->packed_off, plain, plain_length);
         p->packed_off += plain_length;
@@ -440,29 +497,29 @@ static void reset_snapshot_document(snapshot_pull_t *p)
     p->str_escape = false;
     p->collecting_key = false;
     p->maybe_key = false;
-    p->saw_nvram = false;
+    p->after_nvram_colon = false;
+    p->in_nvram_object = false;
     p->key_len = 0;
     p->key[0] = '\0';
 }
 
-static char decode_json_escape(char c)
+static bool decode_json_escape(char *byte)
 {
+    char c = *byte;
     if (c == 'n') {
-        return '\n';
+        *byte = '\n';
+    } else if (c == 'r') {
+        *byte = '\r';
+    } else if (c == 't') {
+        *byte = '\t';
+    } else if (c == 'b') {
+        *byte = '\b';
+    } else if (c == 'f') {
+        *byte = '\f';
+    } else if (c != '"' && c != '\\' && c != '/') {
+        return false;
     }
-    if (c == 'r') {
-        return '\r';
-    }
-    if (c == 't') {
-        return '\t';
-    }
-    if (c == 'b') {
-        return '\b';
-    }
-    if (c == 'f') {
-        return '\f';
-    }
-    return c;
+    return true;
 }
 
 static bool push_state_string_wrap(snapshot_pull_t *p)
@@ -476,67 +533,53 @@ static bool push_state_string_wrap(snapshot_pull_t *p)
     reset_snapshot_document(p);
     p->unwrap_esc[p->unwrap_layers] = false;
     p->unwrap_layers++;
+    p->document_layer = p->unwrap_layers;
     return true;
+}
+
+static void feed_parts(snapshot_pull_t *p, char c)
+{
+    if (p->parts_stage == PARTS_IN_STRING) {
+        if (c == '"') {
+            p->part[p->part_len] = '\0';
+            if (!accept_part(p)) {
+                fail_pull(p, false);
+                return;
+            }
+            p->parts_stage = PARTS_SEPARATOR;
+        } else if (p->part_len + 1U >= sizeof(p->part)) {
+            fail_pull(p, true);
+        } else if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                   (c >= 'a' && c <= 'z') || c == '+' || c == '/' || c == '=' || c == '.') {
+            p->part[p->part_len++] = c;
+        } else {
+            fail_pull(p, false);
+        }
+        return;
+    }
+    if (is_json_ws(c)) {
+        return;
+    }
+    if (p->parts_stage == PARTS_OPEN && c == '[') {
+        p->parts_stage = PARTS_VALUE;
+    } else if (p->parts_stage == PARTS_VALUE && c == '"') {
+        p->part_len = 0;
+        p->parts_stage = PARTS_IN_STRING;
+    } else if (p->parts_stage == PARTS_SEPARATOR && c == ',' && p->packed_off < p->packed_size) {
+        p->parts_stage = PARTS_VALUE;
+    } else if (p->parts_stage == PARTS_SEPARATOR && c == ']' && p->packed_off == p->packed_size) {
+        p->parts_stage = PARTS_END;
+    } else if (p->parts_stage == PARTS_END && c == '}' && p->snapshot_braces > 0) {
+        --p->snapshot_braces;
+    } else {
+        fail_pull(p, false);
+    }
 }
 
 static void feed_json_byte(snapshot_pull_t *p, char c)
 {
-    if (p->failed) {
-        return;
-    }
-
-    if (p->in_parts) {
-        if (p->parts_done) {
-            return;
-        }
-        if (!p->in_part_string) {
-            if (is_json_ws(c) || c == ',') {
-                return;
-            }
-            if (c == '[') {
-                p->parts_array_open = true;
-                return;
-            }
-            if (c == ']') {
-                p->parts_done = true;
-                return;
-            }
-            if (c == '"' && p->parts_array_open) {
-                p->in_part_string = true;
-                p->part_escape = false;
-                p->part_len = 0;
-                p->part[0] = '\0';
-                return;
-            }
-            fail_pull(p, false);
-            return;
-        }
-        if (p->part_escape) {
-            if (p->part_len + 1U >= sizeof(p->part)) {
-                fail_pull(p, true);
-                return;
-            }
-            p->part[p->part_len++] = c;
-            p->part_escape = false;
-            return;
-        }
-        if (c == '\\') {
-            p->part_escape = true;
-            return;
-        }
-        if (c == '"') {
-            p->part[p->part_len] = '\0';
-            p->in_part_string = false;
-            if (!accept_part(p)) {
-                fail_pull(p, false);
-            }
-            return;
-        }
-        if (p->part_len + 1U >= sizeof(p->part)) {
-            fail_pull(p, true);
-            return;
-        }
-        p->part[p->part_len++] = c;
+    if (p->parts_stage != PARTS_PREFIX) {
+        feed_parts(p, c);
         return;
     }
 
@@ -585,8 +628,17 @@ static void feed_json_byte(snapshot_pull_t *p, char c)
     }
     if (c == '{') {
         ++p->brace_depth;
+        if (p->after_nvram_colon && p->brace_depth == 2) {
+            p->in_nvram_object = true;
+        }
     } else if (c == '}') {
+        if (p->brace_depth == 2) {
+            p->in_nvram_object = false;
+        }
         --p->brace_depth;
+    }
+    if (!is_json_ws(c)) {
+        p->after_nvram_colon = false;
     }
 
     if (!p->maybe_key) {
@@ -599,11 +651,12 @@ static void feed_json_byte(snapshot_pull_t *p, char c)
     if (c != ':') {
         return;
     }
-    if (strcmp(p->key, "state") == 0) {
+    if (p->brace_depth == 1 && strcmp(p->key, "state") == 0) {
         p->after_state_colon = true;
-    } else if (strcmp(p->key, "nvram") == 0) {
-        p->saw_nvram = true;
-    } else if (p->saw_nvram && strcmp(p->key, "parts") == 0 && !begin_parts(p)) {
+    } else if (p->brace_depth == 1 && strcmp(p->key, "nvram") == 0) {
+        p->after_nvram_colon = true;
+    } else if (p->brace_depth == 2 && p->in_nvram_object && strcmp(p->key, "parts") == 0 &&
+               !begin_parts(p)) {
         fail_pull(p, p->packed == NULL && p->packed_size > 0);
     }
 }
@@ -616,9 +669,16 @@ static void feed_wire_byte(snapshot_pull_t *p, char c)
 
     int layer = 0;
     while (layer < p->unwrap_layers) {
+        if ((unsigned char)c < 0x20U) {
+            fail_pull(p, false);
+            return;
+        }
         if (p->unwrap_esc[layer]) {
             p->unwrap_esc[layer] = false;
-            c = decode_json_escape(c);
+            if (!decode_json_escape(&c)) {
+                fail_pull(p, false);
+                return;
+            }
             layer++;
             continue;
         }
@@ -627,11 +687,24 @@ static void feed_wire_byte(snapshot_pull_t *p, char c)
             return;
         }
         if (c == '"') {
+            if (p->unwrap_layers == p->document_layer && p->parts_stage != PARTS_PREFIX &&
+                (p->parts_stage != PARTS_END || p->snapshot_braces != 0)) {
+                fail_pull(p, false);
+            }
             p->unwrap_layers = layer;
             memset(p->unwrap_esc, 0, sizeof(p->unwrap_esc));
             return;
         }
         layer++;
+    }
+
+    if (p->unwrap_layers < p->document_layer) {
+        if (c == '}' && p->wrapper_braces > 0) {
+            --p->wrapper_braces;
+        } else if (!is_json_ws(c)) {
+            fail_pull(p, false);
+        }
+        return;
     }
 
     if (p->after_state_colon) {
@@ -642,6 +715,8 @@ static void feed_wire_byte(snapshot_pull_t *p, char c)
         if (c == '"') {
             if (!push_state_string_wrap(p)) {
                 fail_pull(p, false);
+            } else {
+                ++p->wrapper_braces;
             }
             return;
         }
@@ -666,8 +741,15 @@ static void feed_wire_byte(snapshot_pull_t *p, char c)
 static esp_err_t snapshot_feed(void *context, const void *data, size_t length)
 {
     snapshot_pull_t *p = context;
+    if (length > SNAPSHOT_WIRE_MAX - p->wire_len) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    p->wire_len += length;
     const char *bytes = data;
     for (size_t index = 0; index < length; ++index) {
+        if (bytes[index] == '\0') {
+            return ESP_ERR_INVALID_RESPONSE;
+        }
         feed_wire_byte(p, bytes[index]);
         if (p->failed) {
             return p->overflow ? ESP_ERR_INVALID_SIZE : ESP_ERR_INVALID_RESPONSE;
@@ -691,48 +773,32 @@ static void snapshot_pull_release(snapshot_pull_t *p)
     free(p);
 }
 
-static void apply_decoded_nvram(zigbee_snapshot_t *snapshot, cJSON *devices, uint8_t *nvram,
-                                size_t nvram_size, bool have_nvram)
+static esp_err_t apply_decoded_nvram(zigbee_snapshot_t *snapshot, cJSON *devices, uint8_t *nvram,
+                                    size_t nvram_size)
 {
-    snapshot->devices = cJSON_IsArray(devices) ? devices : NULL;
-    if (!cJSON_IsArray(devices)) {
+    if (!cJSON_IsArray(devices) || nvram == NULL || nvram_size == 0 ||
+        ff_run_length(nvram, nvram_size, 0) == nvram_size) {
         cJSON_Delete(devices);
+        if (nvram != NULL) {
+            wipe(nvram, nvram_size);
+            free(nvram);
+        }
+        return ESP_ERR_INVALID_RESPONSE;
     }
+    snapshot->devices = devices;
     snapshot->nvram = nvram;
     snapshot->nvram_size = nvram_size;
-    snapshot->usable = have_nvram;
-    snapshot->empty = !have_nvram &&
-                      (snapshot->devices == NULL || cJSON_GetArraySize(snapshot->devices) == 0);
-}
-
-static void log_snapshot_result(const zigbee_snapshot_t *snapshot)
-{
-    if (snapshot->usable) {
-        unit_log(PU_LOG_INFO, "Pepeunit storage has Zigbee NVRAM (%u bytes, %d device(s))",
-                 (unsigned)snapshot->nvram_size,
-                 snapshot->devices != NULL ? cJSON_GetArraySize(snapshot->devices) : 0);
-    } else if (!snapshot->empty) {
-        unit_log(PU_LOG_WARNING,
-                 "Pepeunit storage has a roster but no usable NVRAM; a new radio network will be formed");
-    } else {
-        unit_log(PU_LOG_INFO, "Pepeunit storage has no Zigbee snapshot");
-    }
+    snapshot->usable = true;
+    snapshot->empty = false;
+    unit_log(PU_LOG_INFO, "Pepeunit storage has Zigbee NVRAM (%u bytes, %d device(s))",
+             (unsigned)nvram_size, cJSON_GetArraySize(devices));
+    return ESP_OK;
 }
 
 static bool finish_streamed_nvram(snapshot_pull_t *p, uint8_t **nvram, size_t *nvram_size)
 {
-    if (p->in_part_string || !p->parts_done || p->packed_off != p->packed_size) {
+    if (p->parts_stage != PARTS_END || p->snapshot_braces != 0 || p->packed_off != p->packed_size) {
         return false;
-    }
-    if (p->packed_size == 0) {
-        uint8_t *raw = malloc(p->nvram_size);
-        if (raw == NULL) {
-            return false;
-        }
-        memset(raw, 0xff, p->nvram_size);
-        *nvram = raw;
-        *nvram_size = p->nvram_size;
-        return true;
     }
     if (!p->sparse) {
         *nvram = p->packed;
@@ -758,7 +824,7 @@ static bool finish_streamed_nvram(snapshot_pull_t *p, uint8_t **nvram, size_t *n
 }
 
 typedef struct {
-    pu_client_t *client;
+    const char *encrypt_key;
     const char *header;
     const char *devices_json;
     const char *nvram_intro;
@@ -774,10 +840,6 @@ static esp_err_t emit_text(pu_stream_emit_t emit, void *ctx, const char *text)
 
 static esp_err_t emit_nvram_parts(snapshot_body_t *body, pu_stream_emit_t emit, void *ctx)
 {
-    char encrypt_key[ENCRYPT_KEY_MAX] = {0};
-    if (read_encrypt_key(body->client, encrypt_key, sizeof(encrypt_key)) != ESP_OK) {
-        return ESP_FAIL;
-    }
     bool first = true;
     esp_err_t err = ESP_OK;
     for (size_t offset = 0; err == ESP_OK && offset < body->packed_len;
@@ -787,7 +849,7 @@ static esp_err_t emit_nvram_parts(snapshot_body_t *body, pu_stream_emit_t emit, 
             chunk = NVRAM_CHUNK_BYTES;
         }
         char *wire = NULL;
-        err = pu_crypto_aes_gcm_encode(encrypt_key, body->packed + offset, chunk, &wire);
+        err = pu_crypto_aes_gcm_encode(body->encrypt_key, body->packed + offset, chunk, &wire);
         if (err != ESP_OK || wire == NULL) {
             err = err == ESP_OK ? ESP_FAIL : err;
         } else {
@@ -807,7 +869,6 @@ static esp_err_t emit_nvram_parts(snapshot_body_t *body, pu_stream_emit_t emit, 
         }
         free(wire);
     }
-    wipe(encrypt_key, sizeof(encrypt_key));
     return err;
 }
 
@@ -878,7 +939,7 @@ esp_err_t zigbee_snapshot_pull(pu_client_t *client, zigbee_snapshot_t *snapshot)
         return ESP_ERR_INVALID_ARG;
     }
     zigbee_snapshot_clear(snapshot);
-    snapshot->empty = true;
+    snapshot->empty = false;
 
     snapshot_pull_t *p = calloc(1, sizeof(*p));
     if (p == NULL) {
@@ -895,39 +956,48 @@ esp_err_t zigbee_snapshot_pull(pu_client_t *client, zigbee_snapshot_t *snapshot)
         snapshot_pull_release(p);
         return err;
     }
+    if (!p->begun || p->unwrap_layers != 0 || p->wrapper_braces != 0) {
+        snapshot_pull_release(p);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
     if (p->nested_wrap) {
         unit_log(PU_LOG_WARNING,
-                 "Pepeunit storage had nested state wrappers; a single snapshot will replace it");
+                 "Pepeunit storage wraps the Zigbee snapshot in multiple JSON layers");
     }
 
-    if (p->in_parts) {
+    if (p->parts_stage != PARTS_PREFIX) {
         uint8_t *nvram = NULL;
         size_t nvram_size = 0;
-        bool have_nvram = finish_streamed_nvram(p, &nvram, &nvram_size);
-        if (p->in_part_string || !p->parts_done) {
+        if (!finish_streamed_nvram(p, &nvram, &nvram_size)) {
             snapshot_pull_release(p);
-            if (nvram != NULL) {
-                wipe(nvram, nvram_size);
-                free(nvram);
-            }
             return ESP_ERR_INVALID_RESPONSE;
         }
-        apply_decoded_nvram(snapshot, p->devices, nvram, nvram_size, have_nvram);
+        err = apply_decoded_nvram(snapshot, p->devices, nvram, nvram_size);
+        if (err == ESP_OK) {
+            snapshot->network = p->network;
+        }
         p->devices = NULL;
-        log_snapshot_result(snapshot);
         snapshot_pull_release(p);
-        return ESP_OK;
+        return err;
     }
 
     if (p->prefix_len == 0) {
+        snapshot->empty = true;
         unit_log(PU_LOG_INFO, "Pepeunit storage is empty");
         snapshot_pull_release(p);
         return ESP_OK;
     }
 
-    cJSON *root = unwrap_document(cJSON_ParseWithLength(p->prefix, p->prefix_len));
+    p->prefix[p->prefix_len] = '\0';
+    cJSON *root = unwrap_document(cJSON_ParseWithLengthOpts(p->prefix, p->prefix_len + 1U,
+                                                            NULL, true));
     snapshot_pull_release(p);
     if (root == NULL) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    if (root->child == NULL) {
+        snapshot->empty = true;
+        cJSON_Delete(root);
         unit_log(PU_LOG_INFO, "Pepeunit storage is empty");
         return ESP_OK;
     }
@@ -936,12 +1006,56 @@ esp_err_t zigbee_snapshot_pull(pu_client_t *client, zigbee_snapshot_t *snapshot)
     cJSON *nvram = cJSON_GetObjectItemCaseSensitive(root, "nvram");
     uint8_t *nvram_data = NULL;
     size_t nvram_size = 0;
-    bool have_nvram = cJSON_IsObject(nvram) &&
-                      decode_nvram_object(client, nvram, &nvram_data, &nvram_size);
+    if (!cJSON_IsObject(nvram) || !decode_nvram_object(client, nvram, &nvram_data, &nvram_size)) {
+        cJSON_Delete(devices);
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    err = apply_decoded_nvram(snapshot, devices, nvram_data, nvram_size);
+    if (err == ESP_OK) {
+        read_snapshot_network(root, &snapshot->network);
+    }
     cJSON_Delete(root);
-    apply_decoded_nvram(snapshot, devices, nvram_data, nvram_size, have_nvram);
-    log_snapshot_result(snapshot);
+    return err;
+}
+
+static esp_err_t compare_radio(const esp_partition_t *partition, const uint8_t *nvram, bool *same)
+{
+    uint8_t buffer[256];
+    *same = false;
+    for (size_t offset = 0; offset < partition->size; offset += sizeof(buffer)) {
+        size_t length = partition->size - offset;
+        if (length > sizeof(buffer)) {
+            length = sizeof(buffer);
+        }
+        esp_err_t err = esp_partition_read(partition, offset, buffer, length);
+        bool matches = err == ESP_OK && (nvram != NULL ? memcmp(buffer, nvram + offset, length) == 0 :
+                                                       ff_run_length(buffer, length, 0) == length);
+        wipe(buffer, sizeof(buffer));
+        if (!matches) {
+            return err;
+        }
+    }
+    *same = true;
     return ESP_OK;
+}
+
+esp_err_t zigbee_snapshot_radio_present(bool *present)
+{
+    if (present == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *present = false;
+    const esp_partition_t *partition = nvram_partition();
+    if (partition == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    bool erased = false;
+    esp_err_t err = compare_radio(partition, NULL, &erased);
+    if (err == ESP_OK) {
+        *present = !erased;
+    }
+    return err;
 }
 
 esp_err_t zigbee_snapshot_install_radio(const zigbee_snapshot_t *snapshot)
@@ -953,15 +1067,83 @@ esp_err_t zigbee_snapshot_install_radio(const zigbee_snapshot_t *snapshot)
     if (partition == NULL || snapshot->nvram_size != partition->size) {
         return ESP_ERR_INVALID_SIZE;
     }
-    esp_err_t err = esp_partition_erase_range(partition, 0, partition->size);
+    bool same = false;
+    esp_err_t err = compare_radio(partition, snapshot->nvram, &same);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (same) {
+        unit_log(PU_LOG_INFO, "Local Zigbee NVRAM matches Pepeunit storage");
+        return ESP_OK;
+    }
+    err = esp_partition_erase_range(partition, 0, partition->size);
     if (err == ESP_OK) {
         err = esp_partition_write(partition, 0, snapshot->nvram, snapshot->nvram_size);
+    }
+    if (err == ESP_OK) {
+        err = compare_radio(partition, snapshot->nvram, &same);
+        if (err == ESP_OK && !same) {
+            err = ESP_ERR_INVALID_CRC;
+        }
     }
     if (err == ESP_OK) {
         unit_log(PU_LOG_INFO, "Installed Zigbee NVRAM from Pepeunit storage");
     } else {
         unit_log(PU_LOG_ERROR, "Failed to install Zigbee NVRAM: %s", esp_err_to_name(err));
     }
+    return err;
+}
+
+esp_err_t zigbee_snapshot_matches_radio(pu_client_t *client, const zigbee_snapshot_t *snapshot,
+                                        bool *matches)
+{
+    if (client == NULL || snapshot == NULL || matches == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *matches = false;
+    if (!snapshot->usable || !snapshot->network.present) {
+        return ESP_OK;
+    }
+    uint8_t extended_pan_id[8] = {0};
+    uint8_t coordinator_ieee[8] = {0};
+    uint8_t local_key[NETWORK_KEY_BYTES] = {0};
+    if (!esp_zb_lock_acquire(pdMS_TO_TICKS(200))) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_zb_get_extended_pan_id(extended_pan_id);
+    esp_zb_get_long_address(coordinator_ieee);
+    bool same_identity =
+        memcmp(extended_pan_id, snapshot->network.extended_pan_id, sizeof(extended_pan_id)) == 0 &&
+        memcmp(coordinator_ieee, snapshot->network.coordinator_ieee, sizeof(coordinator_ieee)) == 0;
+    esp_err_t err = same_identity ? esp_zb_secur_primary_network_key_get(local_key) : ESP_OK;
+    esp_zb_lock_release();
+
+    if (err == ESP_OK && same_identity) {
+        char encrypt_key[ENCRYPT_KEY_MAX] = {0};
+        uint8_t *remote_key = NULL;
+        size_t remote_key_size = 0;
+        err = read_encrypt_key(client, encrypt_key, sizeof(encrypt_key));
+        if (err == ESP_OK) {
+            err = pu_crypto_aes_gcm_decode(encrypt_key, snapshot->network.encrypted_key,
+                                          &remote_key, &remote_key_size);
+        }
+        wipe(encrypt_key, sizeof(encrypt_key));
+        if (err == ESP_OK && (remote_key == NULL || remote_key_size != sizeof(local_key))) {
+            err = ESP_ERR_INVALID_RESPONSE;
+        }
+        if (err == ESP_OK) {
+            uint8_t difference = 0;
+            for (size_t i = 0; i < sizeof(local_key); ++i) {
+                difference |= local_key[i] ^ remote_key[i];
+            }
+            *matches = difference == 0;
+        }
+        if (remote_key != NULL) {
+            wipe(remote_key, remote_key_size);
+            free(remote_key);
+        }
+    }
+    wipe(local_key, sizeof(local_key));
     return err;
 }
 
@@ -1009,6 +1191,12 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
         free(nvram);
         return read_err;
     }
+    if (ff_run_length(nvram, partition->size, 0) == partition->size) {
+        wipe(network_key, sizeof(network_key));
+        wipe(nvram, partition->size);
+        free(nvram);
+        return ESP_ERR_INVALID_STATE;
+    }
 
     char encrypt_key[ENCRYPT_KEY_MAX] = {0};
     char *key_wire = NULL;
@@ -1016,9 +1204,9 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
     if (err == ESP_OK) {
         err = pu_crypto_aes_gcm_encode(encrypt_key, network_key, NETWORK_KEY_BYTES, &key_wire);
     }
-    wipe(encrypt_key, sizeof(encrypt_key));
     wipe(network_key, sizeof(network_key));
     if (err != ESP_OK || key_wire == NULL) {
+        wipe(encrypt_key, sizeof(encrypt_key));
         wipe(nvram, partition->size);
         free(nvram);
         return err == ESP_OK ? ESP_FAIL : err;
@@ -1079,7 +1267,9 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
                  "\"parts\":[",
                  (unsigned)partition->size, (unsigned)payload_len, NVRAM_CHUNK_BYTES);
     }
-    if (header_len < 0 || (size_t)header_len >= sizeof(header) || devices_json == NULL) {
+    if (header_len < 0 || (size_t)header_len >= sizeof(header) || devices_json == NULL ||
+        (size_t)header_len + strlen(devices_json) + strlen(intro) >= SNAPSHOT_PREFIX_MAX) {
+        wipe(encrypt_key, sizeof(encrypt_key));
         if (nvram != NULL) {
             wipe(nvram, partition->size);
             free(nvram);
@@ -1088,12 +1278,13 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
             wipe(packed, packed_len);
             free(packed);
         }
+        const bool memory_error = devices_json == NULL;
         free(devices_json);
-        return ESP_ERR_NO_MEM;
+        return memory_error ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_SIZE;
     }
 
     snapshot_body_t body = {
-        .client = client,
+        .encrypt_key = encrypt_key,
         .header = header,
         .devices_json = devices_json,
         .nvram_intro = intro,
@@ -1104,6 +1295,7 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
     size_t inner_bytes = (size_t)header_len + strlen(devices_json) + strlen(intro) +
                          nvram_parts_json_bytes(payload_len) + strlen(body.suffix);
     err = pu_client_set_state_storage_stream(client, write_snapshot_inner, &body);
+    wipe(encrypt_key, sizeof(encrypt_key));
     if (nvram != NULL) {
         wipe(nvram, partition->size);
         free(nvram);

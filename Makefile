@@ -1,61 +1,75 @@
-IDF_PY ?= idf.py
-ESPTOOL ?= python -m esptool
+.DEFAULT_GOAL := build
+
+TARGET ?= esp32c6
 PORT ?= /dev/ttyACM0
 BAUD ?= 460800
-FACTORY_BIN ?= build/zigbee_station.bin
-FIRMWARE_BIN ?= $(if $(wildcard zigbee_station.bin),zigbee_station.bin,$(FACTORY_BIN))
-ENV_FILE ?= env.json
-SCHEMA_FILE ?= schema.json
+ESP32_IMAGE ?= espressif/idf:v5.4.2
+ENV_FILE ?= .env
+SDK_COMMIT := e6c340e64a4cf39359e4ca57647e76322aeed00d
+SDK_URL ?= https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_esp_idf_client.git
+LOCAL_SDK := $(abspath ../../../libs/pepeunit_esp_idf_client)
+SDK_DIR ?= $(if $(wildcard $(LOCAL_SDK)/.git),$(LOCAL_SDK),$(CURDIR)/.deps/pepeunit_esp_idf_client)
 
-.PHONY: all set-target build factory clean fullclean flash monitor erase install upload menuconfig size
+ifneq ($(TARGET),esp32c6)
+$(error Zigbee Station supports TARGET=esp32c6)
+endif
 
-all: factory
+PROJECT := $(CURDIR)/build/$(TARGET)/project
+SDK_STAGE := $(PROJECT)/pepeunit_esp_idf_client
+DIST := $(CURDIR)/dist
+ARTIFACT := $(DIST)/zigbee_station.bin
+FIRMWARE_BIN ?= $(ARTIFACT)
+DOCKER := docker run --rm --user $(shell id -u):$(shell id -g) --env HOME=/tmp
+IDF := $(DOCKER) --mount "type=bind,source=$(PROJECT),target=/project" \
+       --mount "type=bind,source=$(SDK_STAGE),target=/opt/pepeunit_esp_idf_client,readonly" \
+       --workdir /project $(ESP32_IMAGE) idf.py -B /project/out \
+       -D IDF_TARGET=$(TARGET) -D PEPEUNIT_CLIENT_DIR=/opt/pepeunit_esp_idf_client
+FLASH := $(DOCKER) --device="$(PORT)" --group-add "$$(stat -c %g "$(PORT)")"
 
-set-target:
-	$(IDF_PY) set-target esp32c6
+.PHONY: sdk prepare build release ota factory provision install upload targets
 
-build:
-	$(IDF_PY) build
+targets:
+	@printf '%s\n' $(TARGET)
 
-factory: build
-	$(ESPTOOL) --chip esp32c6 merge_bin -o "$(FACTORY_BIN)" \
-		--flash_mode dio --flash_freq 80m --flash_size 4MB \
-		0x0 build/bootloader/bootloader.bin \
-		0x8000 build/partition_table/partition-table.bin \
-		0x1A000 build/ota_data_initial.bin \
-		0x40000 build/pepeunit_zigbee_station.bin
+sdk:
+	@if [ ! -e "$(SDK_DIR)/.git" ]; then \
+	  mkdir -p "$(dir $(SDK_DIR))" && git clone --no-checkout "$(SDK_URL)" "$(SDK_DIR)"; \
+	fi
+	@if ! git -C "$(SDK_DIR)" cat-file -e '$(SDK_COMMIT)^{commit}'; then \
+	  git -C "$(SDK_DIR)" fetch "$(SDK_URL)" "$(SDK_COMMIT)"; \
+	fi
 
-clean:
-	$(IDF_PY) clean
+prepare: sdk
+	mkdir -p "$(SDK_STAGE)"
+	cp CMakeLists.txt sdkconfig.defaults partitions.csv dependencies.lock "$(PROJECT)/"
+	cp -R main "$(PROJECT)/"
+	git -C "$(SDK_DIR)" archive "$(SDK_COMMIT)" CMakeLists.txt Kconfig idf_component.yml include src | \
+	  tar -x -C "$(SDK_STAGE)"
+	patch --batch --forward --quiet -p1 -d "$(SDK_STAGE)" < patches/esp-idf-client-console-log.patch
 
-fullclean:
-	$(IDF_PY) fullclean
+build: prepare
+	$(IDF) build
 
-flash:
-	$(IDF_PY) -p "$(PORT)" -b "$(BAUD)" flash
+release: prepare
+	mkdir -p "$(DIST)"
+	$(IDF) build merge-bin -o /project/out/release.bin
+	cp "$(PROJECT)/out/release.bin" "$(ARTIFACT)"
 
-monitor:
-	$(IDF_PY) -p "$(PORT)" monitor
+ota factory: release
 
-erase:
-	$(IDF_PY) -p "$(PORT)" erase-flash
+# The merged image is for initial provisioning. Existing mesh data is kept by OTA.
+provision:
+	@test -s "$(ENV_FILE)" || { echo 'Set ENV_FILE to the downloaded Unit .env'; exit 1; }
+	@test "$$(wc -c < "$(ENV_FILE)")" -le 16384 || { echo '.env exceeds the staging partition'; exit 1; }
+	@test -s "$(FIRMWARE_BIN)" || { echo 'Set FIRMWARE_BIN or run make release first'; exit 1; }
+	$(FLASH) --mount "type=bind,source=$(abspath $(FIRMWARE_BIN)),target=/firmware.bin,readonly" \
+	  $(ESP32_IMAGE) python -m esptool --chip $(TARGET) --port "$(PORT)" --baud $(BAUD) \
+	  --after no_reset write_flash 0x0 /firmware.bin
+	$(FLASH) --mount "type=bind,source=$(abspath $(ENV_FILE)),target=/provision.env,readonly" \
+	  $(ESP32_IMAGE) python -m esptool --chip $(TARGET) --port "$(PORT)" --baud $(BAUD) \
+	  write_flash 0x1C000 /provision.env
 
-install:
-	@test -f "$(FIRMWARE_BIN)" || { echo "Missing firmware: $(FIRMWARE_BIN)"; exit 1; }
-	@test -f "$(ENV_FILE)" || { echo "Missing config: $(ENV_FILE)"; exit 1; }
-	@test -f "$(SCHEMA_FILE)" || { echo "Missing config: $(SCHEMA_FILE)"; exit 1; }
-	@test "$$(wc -c < "$(ENV_FILE)")" -le 16384 || { echo "$(ENV_FILE) exceeds 16 KiB"; exit 1; }
-	@test "$$(wc -c < "$(SCHEMA_FILE)")" -le 32768 || { echo "$(SCHEMA_FILE) exceeds 32 KiB"; exit 1; }
-	$(ESPTOOL) --chip esp32c6 --port "$(PORT)" --baud "$(BAUD)" \
-		write_flash 0x0 "$(FIRMWARE_BIN)"
-	$(ESPTOOL) --chip esp32c6 --port "$(PORT)" --baud "$(BAUD)" \
-		write_flash 0x1C000 "$(ENV_FILE)" 0x20000 "$(SCHEMA_FILE)"
+install: provision
 
 upload:
-	./upload.sh "$(PORT)" "$(ENV_FILE)" "$(SCHEMA_FILE)"
-
-menuconfig:
-	$(IDF_PY) menuconfig
-
-size:
-	$(IDF_PY) size-components
+	./upload.sh "$(PORT)" "$(ENV_FILE)" "$(FIRMWARE_BIN)"

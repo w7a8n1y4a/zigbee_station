@@ -1,9 +1,15 @@
 build/
+dist/
+.deps/
 managed_components/
+.env
+.env.*
+!.env.example
 sdkconfig
 sdkconfig.old
 env.json
 schema.json
+io_topics.yml
 log.json
 *.bin
 *.elf

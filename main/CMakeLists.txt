@@ -9,16 +9,14 @@ idf_component_register(
     REQUIRES
         app_update
         esp_coex
+        esp_driver_gpio
         esp_event
-        esp_http_client
-        esp_https_ota
         esp_netif
         esp_partition
-        esp_wifi
+        esp_timer
         espressif__esp-zboss-lib
         espressif__esp-zigbee-lib
         json
-        lwip
         nvs_flash
         pepeunit_esp_idf_client
 )

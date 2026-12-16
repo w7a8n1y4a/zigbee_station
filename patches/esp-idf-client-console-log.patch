@@ -1,0 +1,74 @@
+--- a/src/pu_logger.c
++++ b/src/pu_logger.c
+@@ -1,16 +1,34 @@
+ #include "pu_internal.h"
+ 
+ #include <errno.h>
++#include <inttypes.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+ 
++#include "esp_timer.h"
++
+ static const char *const level_names[] = {
+     "Debug", "Info", "Warning", "Error", "Critical",
+ };
+ 
++static void print_console_log(pu_log_level_t level, const char *message) {
++  static const char *const console_level_names[] = {
++      "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL",
++  };
++  size_t component_length = strspn(
++      message, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-");
++  const char *prefix = "sdk: ";
++  if (component_length > 0 && component_length <= 32 &&
++      message[component_length] == ':' && message[component_length + 1] == ' ') {
++    prefix = "";
++  }
++  printf("%" PRId64 " ms %s %s%s\n", esp_timer_get_time() / 1000,
++         console_level_names[level], prefix, message);
++}
++
+ static esp_err_t publish_log_entry(pu_client_t *client, const char *entry) {
+   size_t length = strlen(entry);
+   if (length > SIZE_MAX - 3) {
+@@ -297,15 +315,21 @@
+     while (((unsigned char)message[length] & 0xc0) == 0x80) --length;
+   }
+   char *text = strndup(message, length);
+-  if (text == NULL ||
+-      !cJSON_AddStringToObject(entry, "level", level_names[level]) ||
+-      !cJSON_AddStringToObject(entry, "text",
+-                              length == 0 || pu_text_valid(text, length)
+-                                  ? text : "[invalid UTF-8]")) {
++  if (text == NULL) {
++    cJSON_Delete(entry);
++    return;
++  }
++  const char *log_text = length == 0 || pu_text_valid(text, length)
++                             ? text : "[invalid UTF-8]";
++  if (!cJSON_AddStringToObject(entry, "level", level_names[level]) ||
++      !cJSON_AddStringToObject(entry, "text", log_text)) {
+     free(text);
+     cJSON_Delete(entry);
+     return;
+   }
++  if (client->config.log_console) {
++    print_console_log(level, log_text);
++  }
+   free(text);
+   if (format_create_datetime(client, timestamp, sizeof(timestamp))) {
+     cJSON_AddStringToObject(entry, "create_datetime", timestamp);
+@@ -315,9 +339,6 @@
+   if (line == NULL) {
+     return;
+   }
+-  if (client->config.log_console) {
+-    puts(line);
+-  }
+   if (client->logger_queue == NULL) {
+     if (client->log_mutex != NULL &&
+         xSemaphoreTake(client->log_mutex, 0) == pdTRUE) {
