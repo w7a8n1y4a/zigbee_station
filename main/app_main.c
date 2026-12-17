@@ -208,9 +208,10 @@ static esp_err_t start_station(station_app_t *station)
                         TAG, "watch Wi-Fi IP");
     ESP_RETURN_ON_ERROR(pu_client_start(station->client), TAG, "start Pepeunit client");
 
-    wait_for_wifi_ip();
+    // The Wi-Fi driver is initialized. Enable coexistence before waiting for an IP.
     ESP_RETURN_ON_ERROR(esp_coex_wifi_i154_enable(), TAG, "enable Wi-Fi/IEEE 802.15.4 coexistence");
     unit_log(PU_LOG_INFO, "Wi-Fi/IEEE 802.15.4 coexistence enabled");
+    wait_for_wifi_ip();
     return zigbee_bridge_start(station->bridge);
 }
 

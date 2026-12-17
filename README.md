@@ -18,7 +18,7 @@ Send a JSON object to `zigbee_command`. Use `aps_send` to send an APS message to
 {"type":"aps_send","destination":{"mode":"short","address":4660,"endpoint":1},"cluster_id":6,"aps_payload_hex":"010102"}
 ```
 
-`zigbee_state` reports the coordinator and device roster. The Station saves network keys and radio data in an encrypted backup in Unit storage. Keep the same Unit and encryption key to restore the backup to another board. A coordinator with an existing local network can start while Unit storage is unavailable. A board with blank Zigbee storage waits for a verified backup or confirmation that Unit storage is empty. A new coordinator uses the configured Zigbee channel and pairing duration. An existing coordinator starts on the channel saved in its network configuration.
+`zigbee_state` reports the coordinator and device roster. The Station publishes it on request, when the roster changes, after a successful backup, and after a minute without another update while MQTT is connected. The Station saves network keys and radio data in an encrypted backup in Unit storage. Keep the same Unit and encryption key to restore the backup to another board. A coordinator with an existing local network can start while Unit storage is unavailable. A board with blank Zigbee storage waits for a verified backup or confirmation that Unit storage is empty. A new coordinator uses the configured Zigbee channel and pairing duration. An existing coordinator starts on the channel saved in its network configuration.
 
 `EnvUpdate` applies the pairing duration, synchronization interval, transmit defaults and time zone. Channel, child capacity and queue sizes are read when the coordinator starts. `IOTopicsUpdate` refreshes MQTT addresses while running.
 
@@ -94,7 +94,7 @@ Use OTA for firmware updates on a running V1 Station. The full USB image overwri
     "max": 86400,
     "unit": "s",
     "default": 900,
-    "description": "Interval for synchronizing the coordinator backup and publishing its roster.",
+    "description": "Interval for synchronizing the coordinator backup in Unit storage.",
     "optional": false,
     "nullable": false
   },
