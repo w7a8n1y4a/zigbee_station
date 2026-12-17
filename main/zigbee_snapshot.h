@@ -30,4 +30,4 @@ esp_err_t zigbee_snapshot_radio_present(bool *present);
 esp_err_t zigbee_snapshot_install_radio(const zigbee_snapshot_t *snapshot);
 esp_err_t zigbee_snapshot_matches_radio(pu_client_t *client, const zigbee_snapshot_t *snapshot,
                                         bool *matches);
-esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices);
+esp_err_t zigbee_snapshot_push(pu_client_t *client, const char *devices_json, unsigned device_count);

@@ -24,6 +24,8 @@
 #define GCM_NONCE_BYTES 12
 #define GCM_TAG_BYTES 16
 #define SNAPSHOT_PREFIX_MAX 8192
+#define SNAPSHOT_PREFIX_INITIAL 512U
+#define SNAPSHOT_PREFIX_TAIL 16U
 #define SNAPSHOT_PART_MAX 2048
 #define SNAPSHOT_KEY_MAX 24
 #define SNAPSHOT_UNWRAP_MAX 8
@@ -126,14 +128,10 @@ static cJSON *unwrap_document(cJSON *root)
     return NULL;
 }
 
-static bool put_le16(uint8_t *dst, size_t cap, size_t *offset, uint16_t value)
+static void put_le16(uint8_t *dst, uint16_t value)
 {
-    if (*offset + 2 > cap) {
-        return false;
-    }
-    dst[(*offset)++] = (uint8_t)(value & 0xff);
-    dst[(*offset)++] = (uint8_t)(value >> 8);
-    return true;
+    dst[0] = (uint8_t)(value & 0xff);
+    dst[1] = (uint8_t)(value >> 8);
 }
 
 static bool get_le16(const uint8_t *src, size_t length, size_t *offset, uint16_t *value)
@@ -155,13 +153,9 @@ static size_t ff_run_length(const uint8_t *src, size_t size, size_t index)
     return run;
 }
 
-static uint8_t *sparse_pack(const uint8_t *src, size_t size, size_t *out_len)
+static bool sparse_pack_into(const uint8_t *src, size_t size, uint8_t *dst, size_t cap,
+                             size_t *out_len)
 {
-    size_t cap = size + size / 2U + 32U;
-    uint8_t *dst = malloc(cap);
-    if (dst == NULL) {
-        return NULL;
-    }
     size_t out = 0;
     for (size_t index = 0; index < size; ) {
         size_t run = ff_run_length(src, size, index);
@@ -177,19 +171,36 @@ static uint8_t *sparse_pack(const uint8_t *src, size_t size, size_t *out_len)
         size_t length = index - start;
         while (length > 0) {
             uint16_t chunk = length > 0xffffU ? 0xffffU : (uint16_t)length;
-            if (start > 0xffffU ||
-                !put_le16(dst, cap, &out, (uint16_t)start) ||
-                !put_le16(dst, cap, &out, chunk) || out + chunk > cap) {
-                free(dst);
-                return NULL;
+            if (start > UINT16_MAX || 4U + chunk > cap - out) {
+                return false;
             }
-            memcpy(dst + out, src + start, chunk);
-            out += chunk;
+            if (dst != NULL) {
+                put_le16(dst + out, (uint16_t)start);
+                put_le16(dst + out + 2U, chunk);
+                memcpy(dst + out + 4U, src + start, chunk);
+            }
+            out += 4U + chunk;
             start += chunk;
             length -= chunk;
         }
     }
     *out_len = out;
+    return true;
+}
+
+static uint8_t *sparse_pack(const uint8_t *src, size_t size, size_t *out_len)
+{
+    size_t packed_len = 0;
+    if (size == 0 || !sparse_pack_into(src, size, NULL, size - 1U, &packed_len) ||
+        packed_len == 0) {
+        return NULL;
+    }
+    uint8_t *dst = malloc(packed_len);
+    if (dst != NULL && !sparse_pack_into(src, size, dst, packed_len, out_len)) {
+        wipe(dst, packed_len);
+        free(dst);
+        return NULL;
+    }
     return dst;
 }
 
@@ -342,8 +353,9 @@ typedef enum {
 typedef struct {
     pu_client_t *client;
     size_t wire_len;
-    char prefix[SNAPSHOT_PREFIX_MAX];
+    char *prefix;
     size_t prefix_len;
+    size_t prefix_capacity;
     char key[SNAPSHOT_KEY_MAX];
     size_t key_len;
     char part[SNAPSHOT_PART_MAX];
@@ -373,8 +385,7 @@ typedef struct {
     bool in_nvram_object;
     bool nested_wrap;
     bool sparse;
-    bool overflow;
-    bool failed;
+    esp_err_t error;
 } snapshot_pull_t;
 
 static cJSON *parse_closed_prefix(snapshot_pull_t *p)
@@ -403,7 +414,7 @@ static cJSON *parse_closed_prefix(snapshot_pull_t *p)
         }
     }
 
-    char close[16];
+    char close[SNAPSHOT_PREFIX_TAIL];
     size_t n = 0;
     close[n++] = '[';
     close[n++] = ']';
@@ -414,24 +425,18 @@ static cJSON *parse_closed_prefix(snapshot_pull_t *p)
     close[n] = '\0';
 
     size_t total = p->prefix_len + n;
-    char *text = malloc(total + 1U);
-    if (text == NULL) {
-        return NULL;
-    }
-    memcpy(text, p->prefix, p->prefix_len);
-    memcpy(text + p->prefix_len, close, n);
-    text[total] = '\0';
-    cJSON *root = unwrap_document(cJSON_ParseWithLengthOpts(text, total + 1U, NULL, true));
-    free(text);
-    return root;
+    memcpy(p->prefix + p->prefix_len, close, n + 1U);
+    return unwrap_document(cJSON_ParseWithLengthOpts(p->prefix, total + 1U, NULL, true));
 }
 
-static bool begin_parts(snapshot_pull_t *p)
+static esp_err_t begin_parts(snapshot_pull_t *p)
 {
     cJSON *root = parse_closed_prefix(p);
     if (root == NULL) {
-        return false;
+        return ESP_ERR_INVALID_RESPONSE;
     }
+    free(p->prefix);
+    p->prefix = NULL;
     cJSON *devices = cJSON_DetachItemFromObjectCaseSensitive(root, "devices");
     p->devices = cJSON_IsArray(devices) ? devices : NULL;
     if (!cJSON_IsArray(devices)) {
@@ -443,18 +448,19 @@ static bool begin_parts(snapshot_pull_t *p)
     read_snapshot_network(root, &p->network);
     cJSON_Delete(root);
     if (!ok) {
-        return false;
+        return ESP_ERR_INVALID_RESPONSE;
     }
     p->packed = malloc(p->packed_size);
     if (p->packed == NULL) {
-        return false;
+        return ESP_ERR_NO_MEM;
     }
-    if (read_encrypt_key(p->client, p->encrypt_key, sizeof(p->encrypt_key)) != ESP_OK) {
-        return false;
+    esp_err_t err = read_encrypt_key(p->client, p->encrypt_key, sizeof(p->encrypt_key));
+    if (err != ESP_OK) {
+        return err;
     }
     p->snapshot_braces = (unsigned)p->brace_depth;
     p->parts_stage = PARTS_OPEN;
-    return true;
+    return ESP_OK;
 }
 
 static bool accept_part(snapshot_pull_t *p)
@@ -483,10 +489,7 @@ static bool accept_part(snapshot_pull_t *p)
 
 static void fail_pull(snapshot_pull_t *p, bool overflow)
 {
-    p->failed = true;
-    if (overflow) {
-        p->overflow = true;
-    }
+    p->error = overflow ? ESP_ERR_INVALID_SIZE : ESP_ERR_INVALID_RESPONSE;
 }
 
 static void reset_snapshot_document(snapshot_pull_t *p)
@@ -583,11 +586,24 @@ static void feed_json_byte(snapshot_pull_t *p, char c)
         return;
     }
 
-    if (p->prefix_len + 1U >= sizeof(p->prefix)) {
+    if (p->prefix_len + 1U >= SNAPSHOT_PREFIX_MAX) {
         unit_log(PU_LOG_ERROR, "Snapshot header exceeded %u bytes before nvram parts",
-                 (unsigned)sizeof(p->prefix));
+                 (unsigned)SNAPSHOT_PREFIX_MAX);
         fail_pull(p, true);
         return;
+    }
+    if (p->prefix_len + 1U + SNAPSHOT_PREFIX_TAIL > p->prefix_capacity) {
+        size_t capacity = p->prefix_capacity == 0 ? SNAPSHOT_PREFIX_INITIAL : p->prefix_capacity * 2U;
+        if (capacity > SNAPSHOT_PREFIX_MAX + SNAPSHOT_PREFIX_TAIL) {
+            capacity = SNAPSHOT_PREFIX_MAX + SNAPSHOT_PREFIX_TAIL;
+        }
+        char *prefix = realloc(p->prefix, capacity);
+        if (prefix == NULL) {
+            p->error = ESP_ERR_NO_MEM;
+            return;
+        }
+        p->prefix = prefix;
+        p->prefix_capacity = capacity;
     }
     p->prefix[p->prefix_len++] = c;
 
@@ -655,15 +671,14 @@ static void feed_json_byte(snapshot_pull_t *p, char c)
         p->after_state_colon = true;
     } else if (p->brace_depth == 1 && strcmp(p->key, "nvram") == 0) {
         p->after_nvram_colon = true;
-    } else if (p->brace_depth == 2 && p->in_nvram_object && strcmp(p->key, "parts") == 0 &&
-               !begin_parts(p)) {
-        fail_pull(p, p->packed == NULL && p->packed_size > 0);
+    } else if (p->brace_depth == 2 && p->in_nvram_object && strcmp(p->key, "parts") == 0) {
+        p->error = begin_parts(p);
     }
 }
 
 static void feed_wire_byte(snapshot_pull_t *p, char c)
 {
-    if (p->failed) {
+    if (p->error != ESP_OK) {
         return;
     }
 
@@ -751,8 +766,8 @@ static esp_err_t snapshot_feed(void *context, const void *data, size_t length)
             return ESP_ERR_INVALID_RESPONSE;
         }
         feed_wire_byte(p, bytes[index]);
-        if (p->failed) {
-            return p->overflow ? ESP_ERR_INVALID_SIZE : ESP_ERR_INVALID_RESPONSE;
+        if (p->error != ESP_OK) {
+            return p->error;
         }
     }
     return ESP_OK;
@@ -764,6 +779,7 @@ static void snapshot_pull_release(snapshot_pull_t *p)
         return;
     }
     cJSON_Delete(p->devices);
+    free(p->prefix);
     if (p->packed != NULL) {
         wipe(p->packed, p->packed_size);
         free(p->packed);
@@ -948,11 +964,6 @@ esp_err_t zigbee_snapshot_pull(pu_client_t *client, zigbee_snapshot_t *snapshot)
     p->client = client;
     esp_err_t err = pu_client_get_state_storage_stream(client, snapshot_feed, p);
     if (err != ESP_OK) {
-        snapshot_pull_release(p);
-        return err;
-    }
-    if (p->failed) {
-        err = p->overflow ? ESP_ERR_INVALID_SIZE : ESP_ERR_INVALID_RESPONSE;
         snapshot_pull_release(p);
         return err;
     }
@@ -1147,9 +1158,9 @@ esp_err_t zigbee_snapshot_matches_radio(pu_client_t *client, const zigbee_snapsh
     return err;
 }
 
-esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
+esp_err_t zigbee_snapshot_push(pu_client_t *client, const char *devices_json, unsigned device_count)
 {
-    if (client == NULL || !cJSON_IsArray(devices)) {
+    if (client == NULL || devices_json == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -1217,7 +1228,7 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
     const uint8_t *payload = nvram;
     size_t payload_len = partition->size;
     const char *codec = NULL;
-    if (packed != NULL && packed_len < partition->size) {
+    if (packed != NULL) {
         payload = packed;
         payload_len = packed_len;
         codec = NVRAM_CODEC_SPARSE;
@@ -1226,10 +1237,6 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
         wipe(nvram, partition->size);
         free(nvram);
         nvram = NULL;
-    } else if (packed != NULL) {
-        wipe(packed, packed_len);
-        free(packed);
-        packed = NULL;
     }
 
     char ext_hex[17];
@@ -1253,7 +1260,7 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
         SNAPSHOT_VERSION, (unsigned)(esp_timer_get_time() / 1000), channel, pan_id,
         ext_hex, ieee_hex, key_wire);
     free(key_wire);
-    char *devices_json = cJSON_PrintUnformatted(devices);
+    const size_t devices_len = strlen(devices_json);
     char intro[192];
     if (codec != NULL) {
         snprintf(intro, sizeof(intro),
@@ -1267,8 +1274,8 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
                  "\"parts\":[",
                  (unsigned)partition->size, (unsigned)payload_len, NVRAM_CHUNK_BYTES);
     }
-    if (header_len < 0 || (size_t)header_len >= sizeof(header) || devices_json == NULL ||
-        (size_t)header_len + strlen(devices_json) + strlen(intro) >= SNAPSHOT_PREFIX_MAX) {
+    if (header_len < 0 || (size_t)header_len >= sizeof(header) ||
+        (size_t)header_len + devices_len + strlen(intro) >= SNAPSHOT_PREFIX_MAX) {
         wipe(encrypt_key, sizeof(encrypt_key));
         if (nvram != NULL) {
             wipe(nvram, partition->size);
@@ -1278,9 +1285,7 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
             wipe(packed, packed_len);
             free(packed);
         }
-        const bool memory_error = devices_json == NULL;
-        free(devices_json);
-        return memory_error ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_SIZE;
+        return ESP_ERR_INVALID_SIZE;
     }
 
     snapshot_body_t body = {
@@ -1292,7 +1297,7 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
         .packed_len = payload_len,
         .suffix = "]}}",
     };
-    size_t inner_bytes = (size_t)header_len + strlen(devices_json) + strlen(intro) +
+    size_t inner_bytes = (size_t)header_len + devices_len + strlen(intro) +
                          nvram_parts_json_bytes(payload_len) + strlen(body.suffix);
     err = pu_client_set_state_storage_stream(client, write_snapshot_inner, &body);
     wipe(encrypt_key, sizeof(encrypt_key));
@@ -1304,10 +1309,9 @@ esp_err_t zigbee_snapshot_push(pu_client_t *client, const cJSON *devices)
         wipe(packed, packed_len);
         free(packed);
     }
-    free(devices_json);
     if (err == ESP_OK) {
-        unit_log(PU_LOG_INFO, "Pepeunit storage updated: %d device(s), %u byte state",
-                 cJSON_GetArraySize(devices), (unsigned)inner_bytes);
+        unit_log(PU_LOG_INFO, "Pepeunit storage updated: %u device(s), %u byte state",
+                 device_count, (unsigned)inner_bytes);
     } else {
         unit_log(PU_LOG_ERROR,
                  "Pepeunit storage write failed: %s json=%u (free=%u largest=%u)",

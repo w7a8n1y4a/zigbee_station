@@ -25,6 +25,7 @@
 #define GATEWAY_ENDPOINT 1
 #define HA_PROFILE_ID 0x0104
 #define ZIGBEE_MAX_ASDU 255
+#define ZIGBEE_INLINE_ASDU 32
 #define ZIGBEE_MAX_COMMAND_BYTES 2048
 #define MAX_COMMAND_JSON_DEPTH 8
 #define COMMAND_QUEUE_SIZE 8
@@ -72,9 +73,14 @@
 static zigbee_bridge_t *s_bridge;
 static TaskHandle_t s_sync_task;
 
+typedef union {
+    uint8_t bytes[ZIGBEE_INLINE_ASDU];
+    uint8_t *extended;
+} queued_payload_t;
+
 typedef struct {
     uint8_t dst_addr_mode;
-    esp_zb_addr_u dst_addr;
+    uint16_t dst_address;
     uint8_t dst_endpoint;
     uint16_t profile_id;
     uint16_t cluster_id;
@@ -82,12 +88,11 @@ typedef struct {
     uint8_t radius;
     uint8_t tx_options;
     uint16_t payload_length;
-    uint8_t payload[ZIGBEE_MAX_ASDU];
+    queued_payload_t payload;
 } tx_frame_t;
 
 typedef struct {
     uint8_t status;
-    uint8_t dst_addr_mode;
     uint16_t src_short_addr;
     uint16_t dst_short_addr;
     uint8_t src_endpoint;
@@ -97,7 +102,7 @@ typedef struct {
     uint16_t payload_length;
     bool has_source_ieee;
     uint8_t source_ieee[8];
-    uint8_t payload[ZIGBEE_MAX_ASDU];
+    queued_payload_t payload;
 } rx_frame_t;
 
 typedef struct {
@@ -133,7 +138,7 @@ struct zigbee_bridge {
     bool roster_loaded;
     bool pending_removals_full;
     size_t pending_removal_count;
-    uint8_t pending_removals[MAX_PENDING_ROSTER_REMOVALS][8];
+    uint8_t (*pending_removals)[8];
     int64_t permit_join_until_ms;
 };
 
@@ -148,6 +153,43 @@ static zigbee_settings_t current_settings(zigbee_bridge_t *bridge)
     const zigbee_settings_t settings = bridge->settings;
     xSemaphoreGive(bridge->settings_lock);
     return settings;
+}
+
+static uint8_t *queued_payload_bytes(queued_payload_t *payload, size_t length)
+{
+    return length <= ZIGBEE_INLINE_ASDU ? payload->bytes : payload->extended;
+}
+
+static esp_err_t copy_queued_payload(queued_payload_t *payload, const uint8_t *bytes, size_t length)
+{
+    if (length > ZIGBEE_INLINE_ASDU) {
+        payload->extended = malloc(length);
+        if (payload->extended == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    memcpy(queued_payload_bytes(payload, length), bytes, length);
+    return ESP_OK;
+}
+
+static void free_queued_payload(queued_payload_t *payload, size_t length)
+{
+    if (length > ZIGBEE_INLINE_ASDU) {
+        free(payload->extended);
+    }
+}
+
+static esp_err_t enqueue_tx_frame(zigbee_bridge_t *bridge, tx_frame_t *frame, const uint8_t *bytes)
+{
+    esp_err_t err = copy_queued_payload(&frame->payload, bytes, frame->payload_length);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (xQueueSend(bridge->tx_queue, frame, 0) != pdTRUE) {
+        free_queued_payload(&frame->payload, frame->payload_length);
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
 }
 
 typedef struct {
@@ -276,6 +318,8 @@ static void finish_roster_load(zigbee_bridge_t *bridge)
     bridge->roster_loaded = true;
     bridge->pending_removal_count = 0;
     bridge->pending_removals_full = false;
+    free(bridge->pending_removals);
+    bridge->pending_removals = NULL;
 }
 
 static cJSON *registry_find_by_ieee(zigbee_bridge_t *bridge, const char *ieee_hex)
@@ -307,12 +351,22 @@ static cJSON *registry_find_by_short(zigbee_bridge_t *bridge, uint16_t short_add
 
 static void set_json_string(cJSON *object, const char *key, const char *value)
 {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (cJSON_IsString(item)) {
+        cJSON_SetValuestring(item, value);
+        return;
+    }
     cJSON_DeleteItemFromObjectCaseSensitive(object, key);
     cJSON_AddStringToObject(object, key, value);
 }
 
 static void set_json_number(cJSON *object, const char *key, double value)
 {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (cJSON_IsNumber(item)) {
+        cJSON_SetNumberValue(item, value);
+        return;
+    }
     cJSON_DeleteItemFromObjectCaseSensitive(object, key);
     cJSON_AddNumberToObject(object, key, value);
 }
@@ -388,12 +442,14 @@ void zigbee_bridge_request_state(zigbee_bridge_t *bridge)
     }
 }
 
-static cJSON *copy_registry_devices(zigbee_bridge_t *bridge)
+static char *serialize_registry_devices(zigbee_bridge_t *bridge, unsigned *device_count)
 {
     xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
-    cJSON *devices = cJSON_Duplicate(registry_devices(bridge), true);
+    cJSON *devices = registry_devices(bridge);
+    char *json = cJSON_PrintUnformatted(devices);
+    *device_count = (unsigned)cJSON_GetArraySize(devices);
     xSemaphoreGive(bridge->registry_lock);
-    return devices;
+    return json;
 }
 
 static esp_err_t publish_registry_state(zigbee_bridge_t *bridge)
@@ -404,24 +460,26 @@ static esp_err_t publish_registry_state(zigbee_bridge_t *bridge)
         return err;
     }
 
-    cJSON *devices = copy_registry_devices(bridge);
     cJSON *state = cJSON_CreateObject();
-    err = ESP_ERR_NO_MEM;
+    char *json = NULL;
+    xSemaphoreTake(bridge->registry_lock, portMAX_DELAY);
+    cJSON *devices = registry_devices(bridge);
     if (devices != NULL && state != NULL && cJSON_AddItemReferenceToObject(state, "devices", devices) &&
         cJSON_AddStringToObject(state, "type", "network_state") != NULL &&
         cJSON_AddNumberToObject(state, "version", 3) != NULL &&
         cJSON_AddNumberToObject(state, "updated_ms", (double)(esp_timer_get_time() / 1000)) != NULL &&
         cJSON_AddItemToObject(state, "network", network)) {
         network = NULL;
-        char *json = cJSON_PrintUnformatted(state);
-        if (json != NULL) {
-            err = pu_client_publish_to_topics(bridge->client, "zigbee_state", json);
-            free(json);
-        }
+        json = cJSON_PrintUnformatted(state);
     }
     cJSON_Delete(state);
+    xSemaphoreGive(bridge->registry_lock);
     cJSON_Delete(network);
-    cJSON_Delete(devices);
+    if (json == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    err = pu_client_publish_to_topics(bridge->client, "zigbee_state", json);
+    free(json);
     return err;
 }
 
@@ -706,7 +764,7 @@ static bool try_answer_time_read(zigbee_bridge_t *bridge, const esp_zb_apsde_dat
 
     tx_frame_t frame = {0};
     frame.dst_addr_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-    frame.dst_addr.addr_short = indication->src_short_addr;
+    frame.dst_address = indication->src_short_addr;
     frame.dst_endpoint = indication->src_endpoint;
     frame.profile_id = indication->profile_id != 0 ? indication->profile_id : HA_PROFILE_ID;
     frame.cluster_id = ZCL_CLUSTER_ID_TIME;
@@ -715,11 +773,12 @@ static bool try_answer_time_read(zigbee_bridge_t *bridge, const esp_zb_apsde_dat
     frame.radius = settings.default_radius;
     frame.tx_options = settings.default_ack ? ESP_ZB_APSDE_TX_OPT_ACK_TX : 0;
 
+    uint8_t payload[ZIGBEE_MAX_ASDU];
     size_t offset = 0;
-    if (!put_u8(frame.payload, sizeof(frame.payload), &offset,
+    if (!put_u8(payload, sizeof(payload), &offset,
                 ZCL_FC_SERVER_TO_CLIENT | ZCL_FC_DISABLE_DEFAULT_RSP) ||
-        !put_u8(frame.payload, sizeof(frame.payload), &offset, sequence) ||
-        !put_u8(frame.payload, sizeof(frame.payload), &offset, ZCL_CMD_READ_ATTRIBUTES_RSP)) {
+        !put_u8(payload, sizeof(payload), &offset, sequence) ||
+        !put_u8(payload, sizeof(payload), &offset, ZCL_CMD_READ_ATTRIBUTES_RSP)) {
         return false;
     }
 
@@ -727,14 +786,15 @@ static bool try_answer_time_read(zigbee_bridge_t *bridge, const esp_zb_apsde_dat
     for (size_t index = 0; index < attribute_count; ++index) {
         uint16_t attribute_id = (uint16_t)asdu[3 + index * 2] |
                                 ((uint16_t)asdu[4 + index * 2] << 8);
-        if (!append_time_attribute(&settings, attribute_id, frame.payload,
-                                   sizeof(frame.payload), &offset)) {
+        if (!append_time_attribute(&settings, attribute_id, payload, sizeof(payload), &offset)) {
             return false;
         }
     }
     frame.payload_length = (uint16_t)offset;
-    if (xQueueSend(bridge->tx_queue, &frame, 0) != pdTRUE) {
-        unit_log(PU_LOG_WARNING, "Time reply dropped: tx queue full");
+    esp_err_t err = enqueue_tx_frame(bridge, &frame, payload);
+    if (err != ESP_OK) {
+        const char *error = err == ESP_ERR_TIMEOUT ? "tx queue full" : esp_err_to_name(err);
+        unit_log(PU_LOG_WARNING, "Time reply dropped: %s", error);
         return false;
     }
     return true;
@@ -750,7 +810,6 @@ static bool aps_indication_handler(esp_zb_apsde_data_ind_t indication)
     }
     rx_frame_t frame = {
         .status = indication.status,
-        .dst_addr_mode = indication.dst_addr_mode,
         .src_short_addr = indication.src_short_addr,
         .dst_short_addr = indication.dst_short_addr,
         .src_endpoint = indication.src_endpoint,
@@ -759,11 +818,15 @@ static bool aps_indication_handler(esp_zb_apsde_data_ind_t indication)
         .cluster_id = indication.cluster_id,
         .payload_length = (uint16_t)indication.asdu_length,
     };
-    memcpy(frame.payload, indication.asdu, frame.payload_length);
+    if (copy_queued_payload(&frame.payload, indication.asdu, frame.payload_length) != ESP_OK) {
+        unit_log(PU_LOG_WARNING, "RX out of memory; dropping APS frame");
+        return false;
+    }
     if (esp_zb_ieee_address_by_short(frame.src_short_addr, frame.source_ieee) == ESP_OK) {
         frame.has_source_ieee = true;
     }
     if (xQueueSend(s_bridge->rx_queue, &frame, 0) != pdPASS) {
+        free_queued_payload(&frame.payload, frame.payload_length);
         unit_log(PU_LOG_WARNING, "RX queue full; dropping APS frame");
     }
     return false;
@@ -796,6 +859,7 @@ static void rx_task(void *argument)
                  frame.src_endpoint, frame.cluster_id, frame.payload_length);
         cJSON *root = pu_client_is_connected(bridge->client) ? cJSON_CreateObject() : NULL;
         if (root == NULL) {
+            free_queued_payload(&frame.payload, frame.payload_length);
             free(source_ieee);
             continue;
         }
@@ -811,7 +875,9 @@ static void rx_task(void *argument)
         cJSON_AddNumberToObject(root, "destination_endpoint", frame.dst_endpoint);
         cJSON_AddNumberToObject(root, "profile_id", frame.profile_id);
         cJSON_AddNumberToObject(root, "cluster_id", frame.cluster_id);
-        char *payload_hex = hex_encode(frame.payload, frame.payload_length);
+        char *payload_hex = hex_encode(queued_payload_bytes(&frame.payload, frame.payload_length),
+                                       frame.payload_length);
+        free_queued_payload(&frame.payload, frame.payload_length);
         if (payload_hex != NULL) {
             cJSON_AddStringToObject(root, "aps_payload_hex", payload_hex);
             free(payload_hex);
@@ -832,13 +898,13 @@ static void tx_task(void *argument)
     while (xQueueReceive(bridge->tx_queue, &frame, portMAX_DELAY) == pdTRUE) {
         esp_zb_apsde_data_req_t request = {
             .dst_addr_mode = frame.dst_addr_mode,
-            .dst_addr = frame.dst_addr,
+            .dst_addr = {.addr_short = frame.dst_address},
             .dst_endpoint = frame.dst_endpoint,
             .profile_id = frame.profile_id,
             .cluster_id = frame.cluster_id,
             .src_endpoint = frame.src_endpoint,
             .asdu_length = frame.payload_length,
-            .asdu = frame.payload,
+            .asdu = queued_payload_bytes(&frame.payload, frame.payload_length),
             .tx_options = frame.tx_options,
             .use_alias = false,
             .radius = frame.radius,
@@ -846,10 +912,11 @@ static void tx_task(void *argument)
         esp_zb_lock_acquire(portMAX_DELAY);
         esp_err_t err = esp_zb_aps_data_request(&request);
         esp_zb_lock_release();
+        free_queued_payload(&frame.payload, frame.payload_length);
         if (err != ESP_OK) {
             cJSON *data = cJSON_CreateObject();
             cJSON_AddStringToObject(data, "error", esp_err_to_name(err));
-            cJSON_AddNumberToObject(data, "destination_address", frame.dst_addr.addr_short);
+            cJSON_AddNumberToObject(data, "destination_address", frame.dst_address);
             publish_event(bridge, "tx_error", data);
         }
     }
@@ -905,11 +972,12 @@ static esp_err_t parse_destination(const cJSON *root, tx_frame_t *frame)
     } else {
         return ESP_ERR_NOT_SUPPORTED;
     }
-    frame->dst_addr.addr_short = (uint16_t)destination_address;
+    frame->dst_address = (uint16_t)destination_address;
     return ESP_OK;
 }
 
-static esp_err_t parse_tx_frame(zigbee_bridge_t *bridge, const cJSON *root, tx_frame_t *frame)
+static esp_err_t parse_tx_frame(zigbee_bridge_t *bridge, const cJSON *root, tx_frame_t *frame,
+                                uint8_t payload[ZIGBEE_MAX_ASDU])
 {
     memset(frame, 0, sizeof(*frame));
     esp_err_t err = parse_destination(root, frame);
@@ -946,7 +1014,7 @@ static esp_err_t parse_tx_frame(zigbee_bridge_t *bridge, const cJSON *root, tx_f
         if (zcl != NULL || !cJSON_IsString(aps_payload)) {
             return ESP_ERR_INVALID_ARG;
         }
-        err = hex_decode(aps_payload->valuestring, frame->payload, sizeof(frame->payload), &decoded);
+        err = hex_decode(aps_payload->valuestring, payload, ZIGBEE_MAX_ASDU, &decoded);
         frame->payload_length = (uint16_t)decoded;
         return err;
     }
@@ -965,16 +1033,15 @@ static esp_err_t parse_tx_frame(zigbee_bridge_t *bridge, const cJSON *root, tx_f
         return ESP_ERR_INVALID_ARG;
     }
     size_t offset = 0;
-    frame->payload[offset++] = (uint8_t)frame_control;
+    payload[offset++] = (uint8_t)frame_control;
     if (manufacturer != NULL) {
-        put_le16(frame->payload, sizeof(frame->payload), &offset, (uint16_t)manufacturer_code);
+        put_le16(payload, ZIGBEE_MAX_ASDU, &offset, (uint16_t)manufacturer_code);
     }
-    frame->payload[offset++] = (uint8_t)sequence;
-    frame->payload[offset++] = (uint8_t)command;
+    payload[offset++] = (uint8_t)sequence;
+    payload[offset++] = (uint8_t)command;
     size_t decoded = 0;
     if (zcl_payload != NULL) {
-        err = hex_decode(zcl_payload->valuestring, frame->payload + offset,
-                         sizeof(frame->payload) - offset, &decoded);
+        err = hex_decode(zcl_payload->valuestring, payload + offset, ZIGBEE_MAX_ASDU - offset, &decoded);
     }
     frame->payload_length = (uint16_t)(offset + decoded);
     return err;
@@ -1167,9 +1234,13 @@ static void process_zigbee_command(zigbee_bridge_t *bridge, const uint8_t *paylo
     if (strcmp(type->valuestring, "aps_send") == 0) {
         unit_log(PU_LOG_INFO, "MQTT command received: aps_send");
         tx_frame_t frame;
-        esp_err_t err = parse_tx_frame(bridge, root, &frame);
-        if (err != ESP_OK || xQueueSend(bridge->tx_queue, &frame, 0) != pdTRUE) {
-            const char *error = err == ESP_OK ? "tx_queue_full" : esp_err_to_name(err);
+        uint8_t aps_payload[ZIGBEE_MAX_ASDU];
+        esp_err_t err = parse_tx_frame(bridge, root, &frame, aps_payload);
+        if (err == ESP_OK) {
+            err = enqueue_tx_frame(bridge, &frame, aps_payload);
+        }
+        if (err != ESP_OK) {
+            const char *error = err == ESP_ERR_TIMEOUT ? "tx_queue_full" : esp_err_to_name(err);
             unit_log(PU_LOG_WARNING, "aps_send rejected: %s", error);
             cJSON *data = cJSON_CreateObject();
             cJSON_AddStringToObject(data, "error", error);
@@ -1215,6 +1286,7 @@ static void process_zigbee_command(zigbee_bridge_t *bridge, const uint8_t *paylo
         free(ieee_hex);
     } else if (strcmp(type->valuestring, "get_state") == 0) {
         unit_log(PU_LOG_INFO, "MQTT command received: get_state");
+        unit_log_heap();
         zigbee_bridge_request_state(bridge);
     } else {
         cJSON *data = cJSON_CreateObject();
@@ -1535,10 +1607,11 @@ static void registry_sync_task(void *argument)
         const bool notified = xTaskNotifyWait(0, UINT32_MAX, &flags, wait_ticks) == pdTRUE;
         if (storage_resolved && (!notified || (flags & ZB_SYNC_BACKUP)) &&
             zigbee_bridge_radio_ready(bridge)) {
-            cJSON *devices = copy_registry_devices(bridge);
-            if (devices != NULL) {
-                esp_err_t err = zigbee_snapshot_push(bridge->client, devices);
-                cJSON_Delete(devices);
+            unsigned device_count;
+            char *devices_json = serialize_registry_devices(bridge, &device_count);
+            if (devices_json != NULL) {
+                esp_err_t err = zigbee_snapshot_push(bridge->client, devices_json, device_count);
+                free(devices_json);
                 if (err == ESP_OK) {
                     zigbee_bridge_request_state(bridge);
                 }
@@ -1920,9 +1993,10 @@ esp_err_t zigbee_bridge_create(pu_client_t *client, zigbee_bridge_t **output)
     bridge->registry_lock = xSemaphoreCreateMutex();
     bridge->settings_lock = xSemaphoreCreateMutex();
     bridge->boot_events = xEventGroupCreate();
+    bridge->pending_removals = malloc(MAX_PENDING_ROSTER_REMOVALS * sizeof(*bridge->pending_removals));
     if (bridge->tx_queue == NULL || bridge->rx_queue == NULL ||
         bridge->cmd_queue == NULL || bridge->registry_lock == NULL ||
-        bridge->settings_lock == NULL || bridge->boot_events == NULL) {
+        bridge->settings_lock == NULL || bridge->boot_events == NULL || bridge->pending_removals == NULL) {
         if (bridge->tx_queue != NULL) {
             vQueueDelete(bridge->tx_queue);
         }
@@ -1941,6 +2015,7 @@ esp_err_t zigbee_bridge_create(pu_client_t *client, zigbee_bridge_t **output)
         if (bridge->boot_events != NULL) {
             vEventGroupDelete(bridge->boot_events);
         }
+        free(bridge->pending_removals);
         free(bridge);
         return ESP_ERR_NO_MEM;
     }
@@ -1952,6 +2027,7 @@ esp_err_t zigbee_bridge_create(pu_client_t *client, zigbee_bridge_t **output)
         vSemaphoreDelete(bridge->registry_lock);
         vSemaphoreDelete(bridge->settings_lock);
         vEventGroupDelete(bridge->boot_events);
+        free(bridge->pending_removals);
         free(bridge);
         return ESP_ERR_NO_MEM;
     }

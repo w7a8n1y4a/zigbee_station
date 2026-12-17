@@ -46,6 +46,7 @@ prepare: sdk
 	git -C "$(SDK_DIR)" archive "$(SDK_COMMIT)" CMakeLists.txt Kconfig idf_component.yml include src | \
 	  tar -x -C "$(SDK_STAGE)"
 	patch --batch --forward --quiet -p1 -d "$(SDK_STAGE)" < patches/esp-idf-client-console-log.patch
+	patch --batch --forward --quiet -p1 -d "$(SDK_STAGE)" < patches/esp-idf-client-transport-memory.patch
 
 build: prepare
 	$(IDF) build

@@ -144,7 +144,11 @@ static void supervise_station(station_app_t *station)
 
         bool online = pu_client_is_connected(station->client) &&
                       zigbee_bridge_radio_ready(station->bridge);
-        publish_state |= (events & TOPICS_CHANGED) != 0 || (online && !was_online);
+        bool just_connected = online && !was_online;
+        if (just_connected) {
+            unit_log_heap();
+        }
+        publish_state |= (events & TOPICS_CHANGED) != 0 || just_connected;
         was_online = online;
         if (!online) {
             continue;

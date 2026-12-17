@@ -1,0 +1,171 @@
+--- a/src/pu_network.c
++++ b/src/pu_network.c
+@@ -20,13 +20,15 @@
+   size_t length;
+   size_t capacity;
+   size_t maximum;
+-  bool overflow;
++  esp_err_t error;
+ } response_buffer_t;
+
+ #define PU_HTTP_RX_BUFFER 4096
+ #define PU_HTTP_TX_BUFFER 4096
++#define PU_HTTP_STREAM_RX_BUFFER 2048
++#define PU_HTTP_STREAM_TX_BUFFER 1024
+ #define PU_OTA_TIMEOUT_MS 120000
+-#define PU_MQTT_OUT_BUFFER 8192
++#define PU_MQTT_BUFFER 4096
+ #define PU_OTA_LOG_STEP 131072
+ #define PU_OTA_PTABLE_OFF 0x8000
+ #define PU_OTA_PTABLE_BYTES 0xC00
+@@ -80,8 +82,8 @@
+   esp_http_client_config_t config = {
+       .url = url,
+       .timeout_ms = (int)client->config.http_timeout_ms,
+-      .buffer_size = PU_HTTP_RX_BUFFER,
+-      .buffer_size_tx = PU_HTTP_TX_BUFFER,
++      .buffer_size = PU_HTTP_STREAM_RX_BUFFER,
++      .buffer_size_tx = PU_HTTP_STREAM_TX_BUFFER,
+       .crt_bundle_attach =
+           client->config.skip_tls_verification ? NULL : esp_crt_bundle_attach,
+       .skip_cert_common_name_check = client->config.skip_tls_verification,
+@@ -169,7 +171,7 @@
+   if (status < 200 || status >= 300) {
+     err = ESP_ERR_INVALID_RESPONSE;
+   }
+-  char chunk[PU_HTTP_RX_BUFFER];
++  char chunk[PU_HTTP_STREAM_RX_BUFFER];
+   for (;;) {
+     int read = esp_http_client_read(http, chunk, sizeof(chunk));
+     if (read < 0) {
+@@ -196,20 +198,28 @@
+       buffer == NULL || buffer->maximum == 0) {
+     return ESP_OK;
+   }
++  if (buffer->error != ESP_OK) {
++    return buffer->error;
++  }
++  if ((size_t)event->data_len >= buffer->maximum - buffer->length) {
++    buffer->error = ESP_ERR_INVALID_SIZE;
++    return buffer->error;
++  }
+   size_t needed = buffer->length + (size_t)event->data_len + 1;
+-  if (needed > buffer->maximum) {
+-    buffer->overflow = true;
+-    return ESP_ERR_NO_MEM;
+-  }
+   if (needed > buffer->capacity) {
+-    size_t capacity = buffer->capacity == 0 ? 1024 : buffer->capacity * 2;
++    size_t capacity = buffer->capacity == 0 ? 1024 :
++        buffer->capacity > buffer->maximum / 2 ? buffer->maximum :
++        buffer->capacity * 2;
++    if (capacity > buffer->maximum) {
++      capacity = buffer->maximum;
++    }
+     if (capacity < needed) {
+       capacity = needed;
+     }
+     char *resized = realloc(buffer->data, capacity);
+     if (resized == NULL) {
+-      buffer->overflow = true;
+-      return ESP_ERR_NO_MEM;
++      buffer->error = ESP_ERR_NO_MEM;
++      return buffer->error;
+     }
+     buffer->data = resized;
+     buffer->capacity = capacity;
+@@ -325,8 +335,8 @@
+   if (err == ESP_OK && (status < 200 || status >= 300)) {
+     err = ESP_ERR_INVALID_RESPONSE;
+   }
+-  if (buffer.overflow) {
+-    err = ESP_ERR_INVALID_SIZE;
++  if (buffer.error != ESP_OK) {
++    err = buffer.error;
+   }
+   if (err != ESP_OK) {
+     free(buffer.data);
+@@ -467,6 +477,9 @@
+     pu_command_t command = {.type = PU_COMMAND_MQTT_RESUBSCRIBE};
+     xQueueSend(client->command_queue, &command, 0);
+   } else if (id == MQTT_EVENT_DISCONNECTED || id == MQTT_EVENT_ERROR) {
++    if (id == MQTT_EVENT_DISCONNECTED) {
++      reset_message(&client->mqtt_message);
++    }
+     atomic_store(&client->mqtt_session_up, false);
+     atomic_store(&client->connection_state, PU_CONNECTION_DISCONNECTED);
+     xEventGroupClearBits(client->events, PU_EVENT_MQTT_UP);
+@@ -482,9 +495,11 @@
+     (void)xQueueSend(client->mqtt_acks, &ack, 0);
+   } else if (id == MQTT_EVENT_DATA) {
+     pu_mqtt_message_t *message = &client->mqtt_message;
+-    if (event->current_data_offset == 0) {
++    /* Only the first event supplies a topic. A header-only event leaves
++       the offset at zero for the first payload fragment. */
++    if (event->topic != NULL) {
+       reset_message(message);
+-      if (event->topic == NULL || event->topic_len <= 0 ||
++      if (event->current_data_offset != 0 || event->topic_len <= 0 ||
+           event->total_data_len < 0 ||
+           (size_t)event->total_data_len >
+               client->config.mqtt_max_message_bytes) {
+@@ -658,11 +673,13 @@
+     free(token);
+     return ESP_ERR_NO_MEM;
+   }
+-  int mqtt_in = (int)client->config.mqtt_max_message_bytes;
+-  if (mqtt_in < 1024) {
+-    mqtt_in = 1024;
+-  }
+-  int mqtt_out = mqtt_in > PU_MQTT_OUT_BUFFER ? PU_MQTT_OUT_BUFFER : mqtt_in;
++  /* ESP-MQTT fragments messages that exceed these transport buffers. */
++  size_t buffer_size = client->config.mqtt_max_message_bytes;
++  if (buffer_size < 1024) {
++    buffer_size = 1024;
++  } else if (buffer_size > PU_MQTT_BUFFER) {
++    buffer_size = PU_MQTT_BUFFER;
++  }
+   esp_mqtt_client_config_t config = {
+       .broker.address.uri = uri,
+       .credentials.client_id = unit_uuid,
+@@ -674,8 +691,8 @@
+       .network.timeout_ms = (int)client->config.mqtt_network_timeout_ms,
+       .network.reconnect_timeout_ms =
+           (int)client->config.mqtt_reconnect_timeout_ms,
+-      .buffer.size = mqtt_in,
+-      .buffer.out_size = mqtt_out,
++      .buffer.size = (int)buffer_size,
++      .buffer.out_size = (int)buffer_size,
+   };
+   esp_err_t err = ESP_OK;
+   bool already_started = false;
+--- a/src/pu_client.c
++++ b/src/pu_client.c
+@@ -1201,7 +1201,11 @@
+   if (sink->count != NULL) {
+     for (size_t index = 0; index < length; ++index) {
+       char escaped[8];
+-      *sink->count += json_escape_one(bytes[index], escaped);
++      size_t n = json_escape_one(bytes[index], escaped);
++      if (*sink->count > (size_t)INT_MAX - n) {
++        return ESP_ERR_INVALID_SIZE;
++      }
++      *sink->count += n;
+     }
+     return ESP_OK;
+   }
+@@ -1267,9 +1271,11 @@
+     err = pu_http_session_write(http, suffix, sizeof(suffix) - 1U);
+   }
+   int status = 0;
+-  esp_err_t finish = pu_http_session_finish(http, &status, NULL, NULL);
+-  if (err == ESP_OK) {
+-    err = finish;
++  if (err == ESP_OK) {
++    err = pu_http_session_finish(http, &status, NULL, NULL);
++  } else {
++    esp_http_client_close(http);
++    esp_http_client_cleanup(http);
+   }
+   if (err != ESP_OK) {
+     pu_client_log(client, PU_LOG_ERROR, "set_state_storage failed: %s HTTP %d",

@@ -72,3 +72,326 @@
    if (client->logger_queue == NULL) {
      if (client->log_mutex != NULL &&
          xSemaphoreTake(client->log_mutex, 0) == pdTRUE) {
+--- a/src/pu_client.c
++++ b/src/pu_client.c
+@@ -325,8 +325,10 @@
+   }
+   if (client->config.skip_same_version &&
+       strcmp(version->valuestring, client->installed_version) == 0) {
++    pu_client_log(client, PU_LOG_INFO, "OTA skipped: requested tag is already installed");
+     return ESP_OK;
+   }
++  pu_client_log(client, PU_LOG_INFO, "OTA fetching the target environment");
+   char *dotenv = NULL;
+   size_t length = 0;
+   esp_err_t err = fetch_document(client, true, &dotenv, &length);
+@@ -352,6 +354,10 @@
+     pu_free_runtime_snapshot(&snapshot);
+     cJSON_Delete(env);
+   }
++  if (err != ESP_OK) {
++    pu_client_log(client, PU_LOG_ERROR, "OTA could not load the target environment: %s",
++                  esp_err_to_name(err));
++  }
+   if (err == ESP_OK && client->config.callbacks.on_update != NULL) {
+     err = client->config.callbacks.on_update(
+         client, command, client->config.callbacks.context);
+@@ -359,6 +365,7 @@
+     err = pu_ota_install(client, link->valuestring, version->valuestring,
+                          dotenv, length);
+     if (err == ESP_OK) {
++      pu_client_log(client, PU_LOG_INFO, "OTA installed the firmware. Restarting");
+       vTaskDelay(pdMS_TO_TICKS(250));
+       esp_restart();
+     }
+@@ -554,6 +561,7 @@
+   const cJSON *command = cJSON_GetObjectItemCaseSensitive(body, "command");
+   esp_err_t err = ESP_ERR_INVALID_RESPONSE;
+   if (cJSON_IsString(command) && strcmp(command->valuestring, expected) == 0) {
++    pu_client_log(client, PU_LOG_INFO, "MQTT command received: %s", expected);
+     switch (message->type) {
+     case PU_COMMAND_UPDATE:
+       err = process_update(client, body);
+--- a/src/pu_network.c
++++ b/src/pu_network.c
+@@ -7,6 +7,8 @@
+ #include <string.h>
+ #include <strings.h>
+
++#include "esp_app_desc.h"
++#include "esp_app_format.h"
+ #include "esp_crt_bundle.h"
+ #include "esp_flash_partitions.h"
+ #include "esp_log.h"
+@@ -26,9 +28,11 @@
+ #define PU_OTA_TIMEOUT_MS 120000
+ #define PU_MQTT_OUT_BUFFER 8192
+ #define PU_OTA_LOG_STEP 131072
+-#define PU_OTA_IMAGE_MAGIC 0xE9
+ #define PU_OTA_PTABLE_OFF 0x8000
+ #define PU_OTA_PTABLE_BYTES 0xC00
++#define PU_OTA_APP_DESC_OFFSET \
++  (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t))
++#define PU_OTA_APP_HEADER_BYTES (PU_OTA_APP_DESC_OFFSET + sizeof(uint32_t))
+
+ static bool plain_http_allowed(const pu_client_t *client) {
+ #ifdef CONFIG_PU_ALLOW_INSECURE_TRANSPORT
+@@ -792,19 +796,11 @@
+   pu_client_log(client, PU_LOG_INFO, "OTA download from %.*s", host_len, host);
+ }
+
+-static uint32_t factory_app_offset(const uint8_t *image, size_t length) {
+-  if (image == NULL || image[0] != PU_OTA_IMAGE_MAGIC ||
+-      length < PU_OTA_PTABLE_OFF + sizeof(esp_partition_info_t)) {
+-    return 0;
+-  }
+-  size_t cursor = PU_OTA_PTABLE_OFF;
+-  for (int index = 0; index < 16; ++index) {
++static uint32_t factory_app_offset(const uint8_t *table) {
++  for (size_t cursor = 0; cursor < PU_OTA_PTABLE_BYTES;
++       cursor += sizeof(esp_partition_info_t)) {
+     esp_partition_info_t entry;
+-    if (cursor + sizeof(entry) > length) {
+-      break;
+-    }
+-    memcpy(&entry, image + cursor, sizeof(entry));
+-    cursor += sizeof(entry);
++    memcpy(&entry, table + cursor, sizeof(entry));
+     if (entry.magic == ESP_PARTITION_MAGIC_MD5 || entry.magic == 0xFFFF) {
+       break;
+     }
+@@ -812,7 +808,8 @@
+       return 0;
+     }
+     if (entry.type == PART_TYPE_APP &&
+-        (entry.subtype & PART_SUBTYPE_OTA_FLAG) == PART_SUBTYPE_OTA_FLAG &&
++        entry.subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_0 &&
++        entry.subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MAX &&
+         entry.pos.offset >= 0x10000 && (entry.pos.offset % 0x10000) == 0) {
+       return entry.pos.offset;
+     }
+@@ -820,8 +817,8 @@
+   return 0;
+ }
+
+-static esp_err_t ota_read(esp_http_client_handle_t http, void *buffer, size_t want,
+-                          size_t *got) {
++static esp_err_t ota_read_exact(esp_http_client_handle_t http, void *buffer,
++                               size_t want) {
+   size_t received = 0;
+   while (received < want) {
+     int read = esp_http_client_read(http, (char *)buffer + received,
+@@ -830,11 +827,76 @@
+       return ESP_FAIL;
+     }
+     if (read == 0) {
+-      break;
++      return ESP_ERR_INVALID_SIZE;
+     }
+     received += (size_t)read;
+   }
+-  *got = received;
++  return ESP_OK;
++}
++
++static esp_err_t ota_discard(esp_http_client_handle_t http, uint8_t *chunk,
++                             size_t total) {
++  while (total != 0) {
++    size_t length = total < PU_HTTP_RX_BUFFER ? total : PU_HTTP_RX_BUFFER;
++    esp_err_t err = ota_read_exact(http, chunk, length);
++    if (err != ESP_OK) {
++      return err;
++    }
++    total -= length;
++  }
++  return ESP_OK;
++}
++
++static bool ota_has_app_header(const uint8_t *header) {
++  uint32_t magic;
++  memcpy(&magic, header + PU_OTA_APP_DESC_OFFSET, sizeof(magic));
++  return header[0] == ESP_IMAGE_HEADER_MAGIC && magic == ESP_APP_DESC_MAGIC_WORD;
++}
++
++static esp_err_t ota_read_app_header(esp_http_client_handle_t http,
++                                     int content_length, uint8_t *chunk,
++                                     uint32_t *app_offset) {
++  esp_err_t err = ota_read_exact(http, chunk, PU_OTA_APP_HEADER_BYTES);
++  if (err != ESP_OK) {
++    return err;
++  }
++  *app_offset = 0;
++  if (ota_has_app_header(chunk)) {
++    return ESP_OK;
++  }
++  if (chunk[0] != ESP_IMAGE_HEADER_MAGIC) {
++    return ESP_ERR_INVALID_RESPONSE;
++  }
++
++  err = ota_discard(http, chunk, PU_OTA_PTABLE_OFF - PU_OTA_APP_HEADER_BYTES);
++  if (err == ESP_OK) {
++    err = ota_read_exact(http, chunk, PU_OTA_PTABLE_BYTES);
++  }
++  if (err != ESP_OK) {
++    return err;
++  }
++  uint32_t offset = factory_app_offset(chunk);
++  const size_t table_end = PU_OTA_PTABLE_OFF + PU_OTA_PTABLE_BYTES;
++  if (offset < table_end) {
++    return ESP_ERR_INVALID_RESPONSE;
++  }
++  if (content_length > 0 &&
++      ((uint32_t)content_length < offset ||
++       (size_t)content_length - offset < PU_OTA_APP_HEADER_BYTES)) {
++    return ESP_ERR_INVALID_SIZE;
++  }
++
++  err = ota_discard(http, chunk, offset - table_end);
++  if (err == ESP_OK) {
++    err = ota_read_exact(http, chunk, PU_OTA_APP_HEADER_BYTES);
++  }
++  if (err != ESP_OK) {
++    return err;
++  }
++  if (!ota_has_app_header(chunk)) {
++    return ESP_ERR_INVALID_RESPONSE;
++  }
++  *app_offset = offset;
+   return ESP_OK;
+ }
+
+@@ -942,6 +1004,8 @@
+         }
+         if (response_length < 0 || status < 300 || status >= 400 ||
+             location == NULL || count == 5) {
++          pu_client_log(client, PU_LOG_WARNING, "OTA download response rejected: HTTP %d",
++                        status);
+           err = ESP_ERR_INVALID_RESPONSE;
+         }
+       }
+@@ -981,38 +1045,40 @@
+   esp_err_t err = open_asset(client, url, &http, &content_length, &redirect);
+   free(redirect);
+   redirect = NULL;
+-  if (err != ESP_OK) return err;
++  if (err != ESP_OK) {
++    pu_client_log(client, PU_LOG_ERROR, "OTA could not open the firmware download: %s",
++                  esp_err_to_name(err));
++    return err;
++  }
+   log_ota_host(client, url);
+-  const size_t head_cap = PU_OTA_PTABLE_OFF + PU_OTA_PTABLE_BYTES;
+-  uint8_t *head = malloc(head_cap);
+-  if (head == NULL) {
++  uint8_t chunk[PU_HTTP_RX_BUFFER];
++  uint32_t app_offset;
++  err = ota_read_app_header(http, content_length, chunk, &app_offset);
++  if (err != ESP_OK) {
++    pu_client_log(client, PU_LOG_ERROR, "OTA could not read the application header: %s",
++                  esp_err_to_name(err));
+     esp_http_client_close(http);
+     esp_http_client_cleanup(http);
+-    return ESP_ERR_NO_MEM;
+-  }
+-
+-  size_t head_len = 0;
+-  if (err == ESP_OK) {
+-    err = ota_read(http, head, head_cap, &head_len);
+-  }
+-  uint32_t skip = err == ESP_OK ? factory_app_offset(head, head_len) : 0;
+-  int image_size = content_length > (int)skip ? content_length - (int)skip : -1;
+-  if (err == ESP_OK && skip > 0) {
++    return err;
++  }
++  int image_size = content_length > 0 ? content_length - (int)app_offset : -1;
++  if (app_offset > 0) {
+     pu_client_log(client, PU_LOG_INFO,
+                   "OTA factory image, using app at 0x%lx (%d bytes)",
+-                  (unsigned long)skip, image_size);
+-  } else if (err == ESP_OK) {
++                  (unsigned long)app_offset, image_size);
++  } else {
+     pu_client_log(client, PU_LOG_INFO,
+                   "OTA image %d bytes, writing flash in %d-byte chunks",
+                   image_size, PU_HTTP_RX_BUFFER);
+   }
+
+-  const esp_partition_t *update =
+-      err == ESP_OK ? esp_ota_get_next_update_partition(NULL) : NULL;
++  const esp_partition_t *update = esp_ota_get_next_update_partition(NULL);
+   esp_ota_handle_t ota = 0;
+   bool began = false;
+-  if (err == ESP_OK && update == NULL) {
++  if (update == NULL) {
+     err = ESP_ERR_NOT_FOUND;
++  } else if (image_size >= 0 && (size_t)image_size > update->size) {
++    err = ESP_ERR_INVALID_SIZE;
+   }
+   if (err == ESP_OK) {
+     err = esp_ota_begin(update, OTA_SIZE_UNKNOWN, &ota);
+@@ -1020,19 +1086,13 @@
+   }
+
+   size_t written = 0;
+-  int last_logged = 0;
+-  if (err == ESP_OK && skip < head_len) {
+-    size_t first = head_len - skip;
+-    err = esp_ota_write(ota, head + skip, first);
++  size_t last_logged = 0;
++  if (err == ESP_OK) {
++    err = esp_ota_write(ota, chunk, PU_OTA_APP_HEADER_BYTES);
+     if (err == ESP_OK) {
+-      written += first;
+-    }
+-  }
+-  free(head);
+-  head = NULL;
+-  size_t still_skip = skip > head_len ? skip - head_len : 0;
+-
+-  uint8_t chunk[PU_HTTP_RX_BUFFER];
++      written = PU_OTA_APP_HEADER_BYTES;
++    }
++  }
+   while (err == ESP_OK && !atomic_load(&client->stopping)) {
+     int read = esp_http_client_read(http, (char *)chunk, sizeof(chunk));
+     if (read < 0) {
+@@ -1042,25 +1102,15 @@
+     if (read == 0) {
+       break;
+     }
+-    const uint8_t *payload = chunk;
+-    size_t left = (size_t)read;
+-    if (still_skip > 0) {
+-      size_t drop = left < still_skip ? left : still_skip;
+-      payload += drop;
+-      left -= drop;
+-      still_skip -= drop;
+-    }
+-    if (left > 0) {
+-      err = esp_ota_write(ota, payload, left);
+-      if (err == ESP_OK) {
+-        written += left;
+-      }
++    err = esp_ota_write(ota, chunk, (size_t)read);
++    if (err == ESP_OK) {
++      written += (size_t)read;
+     }
+     if (err == ESP_OK &&
+-        ((int)written - last_logged >= PU_OTA_LOG_STEP || read == 0)) {
++        written - last_logged >= PU_OTA_LOG_STEP) {
+       pu_client_log(client, PU_LOG_INFO, "OTA wrote %u/%d",
+                     (unsigned)written, image_size);
+-      last_logged = (int)written;
++      last_logged = written;
+     }
+   }
+
+@@ -1072,7 +1122,7 @@
+     err = ESP_ERR_INVALID_STATE;
+   }
+   if (began) {
+-    if (err == ESP_OK && still_skip == 0 && written > 0 &&
++    if (err == ESP_OK && (image_size < 0 || written == (size_t)image_size) &&
+         esp_http_client_is_complete_data_received(http)) {
+       err = esp_ota_end(ota);
+       if (err == ESP_OK) {
