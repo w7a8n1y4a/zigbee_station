@@ -22,17 +22,18 @@ docs:
   installation: |
     1. Create a Zigbee Station Unit in Pepeunit. Select a tag and `zigbee_station.bin` for the ESP32-C6. The firmware expects at least 4 MB of flash and configures the onboard antenna on the Seeed XIAO ESP32-C6.
     2. In **Environment variables**, set `PUC_WIFI_SSID` and `PUC_WIFI_PASS`. Leave the password empty for an open network. Review the Zigbee channel and pairing duration.
-    3. Download `zigbee_station.bin` and the Unit's `.env` from **Installation**. Connect the new board over USB and run the following commands. [Install esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32c6/installation.html).
+    3. Download `zigbee_station.bin` and the Unit's `.env` from **Installation**. Connect the board over USB. Erase its flash, then write both files. [Install esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32c6/installation.html).
+
+       Use OTA for firmware updates on a running V1 Station. Erasing the flash deletes the local Zigbee data. Before a full USB reinstall of an existing station, verify that its encrypted backup is available in Unit storage and use the same Unit credentials in the new `.env`.
 
        ```sh
-       esptool --chip esp32c6 --port PORT --after no-reset write-flash 0x0 zigbee_station.bin
+       esptool --chip esp32c6 --port PORT --after no-reset erase-flash &&
+       esptool --chip esp32c6 --port PORT --after no-reset write-flash 0x0 zigbee_station.bin &&
        esptool --chip esp32c6 --port PORT write-flash 0x1C000 .env
        ```
 
        Replace `PORT` with the board's serial port. The Station downloads `io_topics.yml` on its first connection.
     4. Check that the Unit appears online. Send `{"type":"get_state"}` to `zigbee_command` and check `zigbee_state`.
-
-    Use OTA for firmware updates on a running V1 Station. The full USB image overwrites the local Zigbee flash data. Before a full USB reinstall of an existing station, verify that its encrypted backup is available in Unit storage and use the same Unit credentials in the new `.env`.
 
 env:
   ZIGBEE_CHANNEL:
