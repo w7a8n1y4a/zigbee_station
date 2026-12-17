@@ -158,8 +158,18 @@ Send a JSON object to `zigbee_command`. Use `aps_send` to send an APS message to
     "codec": "json",
     "qos": 0,
     "description": "Send an APS frame or manage the coordinator's Zigbee network.",
-    "example": {
-      "type": "get_state"
+    "examples": {
+      "Get network state": {
+        "type": "get_state"
+      },
+      "Open pairing for 60 seconds": {
+        "type": "permit_join",
+        "seconds": 60
+      },
+      "Close pairing": {
+        "type": "permit_join",
+        "seconds": 0
+      }
     },
     "fields": {
       "type": {

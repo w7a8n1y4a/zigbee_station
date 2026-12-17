@@ -111,7 +111,10 @@ input:
     codec: json
     qos: 0
     description: Send an APS frame or manage the coordinator's Zigbee network.
-    example: {type: get_state}
+    examples:
+      "Get network state": {type: get_state}
+      "Open pairing for 60 seconds": {type: permit_join, seconds: 60}
+      "Close pairing": {type: permit_join, seconds: 0}
     fields:
       type: {type: string, enum: [aps_send, permit_join, remove_device, get_state], max_bytes: 13}
       seconds: {type: int, min: 0, max: 254, unit: s, optional: true}
